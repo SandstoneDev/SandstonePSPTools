@@ -1,0 +1,15 @@
+SandstonePSPTools
+
+SandstoneDebug originated as PSP diagnostics maintained by SandstoneDev.
+SandstoneDebug and the profiler build on code developed for the WoWee PSP port.
+The inherited license and copyright notice are retained in LICENSE.
+https://github.com/SandstoneDev/WoWee-psp-port
+
+Build dependencies are provided by PSPDEV and PSPSDK.
+https://github.com/pspdev/pspdev
+https://github.com/pspdev/pspsdk
+
+The exception import table uses public NID information from ARK-4.
+https://github.com/PSP-Archive/ARK-4
+
+This project is independent of Sony Interactive Entertainment.
