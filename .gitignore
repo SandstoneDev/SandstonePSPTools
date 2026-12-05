@@ -18,3 +18,5 @@ PROFILER.LOG
 prof[0-9][0-9][0-9].bin
 prof[0-9][0-9][0-9].json
 EXIT.TXT
+# raw PSP screenshots (the repository keeps PNG copies)
+shot[0-9][0-9][0-9].bmp

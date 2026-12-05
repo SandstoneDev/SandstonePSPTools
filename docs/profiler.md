@@ -70,3 +70,7 @@ python3 tools/prof2chrome.py prof000.bin -o trace.json
 Open the JSON in [Perfetto](https://ui.perfetto.dev/). Compare CPU scopes, GE markers and frame phases. Use PPSSPP to check that the integration and file export run. Use a real PSP to compare timings.
 
 Build the example with `make profiler-demo`. Copy `dist/SANDSTONEPROFILER` to `PSP/GAME/`. Press **Cross** to record 120 frames, **Square** to toggle the CPU workload and **Start** to exit. The trace goes into `profiles/` beside the EBOOT and the demo writes `PROFILER.LOG`.
+
+## GE load
+
+`summary().geBusyMs` is the time between GE callbacks, so it includes stalls while the CPU builds the list. On hardware a SIGNAL interrupt fires when the GE's command front end *fetches* the signal, up to ~1.3 ms before the preceding primitives finish rasterizing (GESAMPV X1, PSP-3008). FINISH fires at completion. `gePassMs` therefore moves fill-heavy work into the following pass. The total from the first signal to FINISH is reliable. For the share of time the GE actually spends working, link the optional [gesamp](gesamp.md) module. sprof then drives its frame hooks and forwards FINISH and SIGNAL to it automatically.

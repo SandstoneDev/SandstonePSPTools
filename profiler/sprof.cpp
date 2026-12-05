@@ -1,4 +1,5 @@
 #include "sprof.hpp"
+#include "gesamp_internal.h"
 
 #include <pspgu.h>
 #include <pspiofilemgr.h>
@@ -8,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+// Optional GE sampler (gesamp.h): gesamp_start fills gesamp_hook, gesamp_stop clears it.
 
 namespace sandstone::prof {
 namespace {
@@ -65,7 +68,9 @@ volatile unsigned signalCount = 0;
 volatile uint16_t signalId[kMaxSignals];
 volatile uint32_t signalTime[kMaxSignals], finishTime = 0;
 volatile bool sawFinish = false, acceptSignals = false;
-GuCallback previousSignal = nullptr, previousFinish = nullptr;
+// Own alias: some pspsdk releases have no GuCallback typedef; sceGuSetCallback returns void*.
+using SprofGuCallback = void (*)(int);
+SprofGuCallback previousSignal = nullptr, previousFinish = nullptr;
 
 uint32_t now() { return sceKernelGetSystemTimeLow(); }
 
@@ -79,6 +84,7 @@ uint64_t idleTime()
 
 void onSignal(int id)
 {
+    if (auto hook = gesamp_hook.note_signal) hook(id);
     const unsigned value = static_cast<unsigned>(id);
     if (value >= kFirstSignal && value < kFirstSignal + kMaxGePasses) {
         const unsigned slot = signalCount;
@@ -94,6 +100,7 @@ void onSignal(int id)
 
 void onFinish(int id)
 {
+    if (auto hook = gesamp_hook.note_finish) hook();
     if (acceptSignals) {
         finishTime = now();
         sawFinish = true;
@@ -178,8 +185,8 @@ bool init(const Config& config)
     g.build = config.build;
     g.ge = config.ge;
     if (g.ge) {
-        previousSignal = reinterpret_cast<GuCallback>(sceGuSetCallback(GU_CALLBACK_SIGNAL, onSignal));
-        previousFinish = reinterpret_cast<GuCallback>(sceGuSetCallback(GU_CALLBACK_FINISH, onFinish));
+        previousSignal = reinterpret_cast<SprofGuCallback>(sceGuSetCallback(GU_CALLBACK_SIGNAL, onSignal));
+        previousFinish = reinterpret_cast<SprofGuCallback>(sceGuSetCallback(GU_CALLBACK_FINISH, onFinish));
     }
     g.initialized = true;
     return true;
@@ -200,6 +207,7 @@ void shutdown()
 void beginFrame()
 {
     if (!g.initialized || g.frameOpen) return;
+    if (auto hook = gesamp_hook.frame_begin) hook();
     signalCount = 0;
     sawFinish = false;
     g.built = g.done = false;
@@ -241,6 +249,8 @@ void geDone()
             record(Pass, start, end, id);
         }
     }
+    // After the GE finished the frame: closes gesamp's frame and runs its replay probe.
+    if (auto hook = gesamp_hook.frame_end) hook();
 }
 
 void endFrame()

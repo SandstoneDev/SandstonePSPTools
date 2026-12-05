@@ -14,6 +14,8 @@ SandstoneDebug is a library for diagnosing an application's own PSP homebrew bui
 
 Read the [profiler guide](docs/profiler.md) and the [profiler demo](examples/profiler-demo/main.cpp). Use static labels and one set of frame hooks on the rendering thread. When GE markers are enabled, check existing GU callbacks and the reserved signal range before installing the profiler. Take captures between frames and validate the resulting trace with the converter before interpreting it.
 
+For GE load, read [docs/gesamp.md](docs/gesamp.md). Include `profiler/gesamp.mk` and remove any wraps of `sceGeListUpdateStallAddr`, `sceGeListEnQueue` or `sceGeListEnQueueHead` that the application defines itself. Use polling (`busy_pct`) only when the GE is the bottleneck, and the replay probe for CPU-starved frames. Check `gesamp_status()` on hardware: WRAPS, STALL_SEEN and FINISH_SEEN must be set.
+
 ## Verify and report
 
 1. Build from a clean source checkout with an official PSPDEV toolchain. Review compiler, linker and import-fixup output. Preserve the linker map with its build ID.

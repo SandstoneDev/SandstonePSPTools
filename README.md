@@ -4,6 +4,8 @@ SandstoneDebug is a diagnostics library for PSP homebrew. It installs a crash ha
 
 SandstoneProfiler adds main-thread CPU zones, Graphics Engine markers, frame timings and captures for Perfetto. It has its own library and demo. See the [profiler integration guide](docs/profiler.md).
 
+**New in 0.2: the profiler measures Graphics Engine load.** The PSP has no hardware counter for it, so the optional `gesamp` module works it out in user mode and reports how busy the GE was. Each number comes with its measured accuracy on a PSP-3008. See [GE load](#ge-load-how-busy-is-the-graphics-engine) below.
+
 ## Build
 
 Install [PSPDEV v20261101](https://github.com/pspdev/pspdev/releases/tag/v20261101) or a compatible release and make sure its `bin` directory is on `PATH`. Run GNU Make from this directory on Linux or WSL. Python 3 is used for symbolization.
@@ -12,7 +14,7 @@ Install [PSPDEV v20261101](https://github.com/pspdev/pspdev/releases/tag/v202611
 make
 ```
 
-The build writes `lib/libsdbg.a`, `prx/sdbg.prx` and a ready-to-copy `dist/SANDSTONEDEBUG` folder. It also produces `examples/debug-demo/debug-demo.map`. Use `make debug` to build just the debugger library and PRX. The default build also produces `profiler/libsprof.a` and `dist/SANDSTONEPROFILER`.
+The build writes `lib/libsdbg.a`, `prx/sdbg.prx` and a ready-to-copy `dist/SANDSTONEDEBUG` folder. It also produces `examples/debug-demo/debug-demo.map`. Use `make debug` to build just the debugger library and PRX. The default build also produces `profiler/libsprof.a`, `dist/SANDSTONEPROFILER` and the GE-load validator `dist/GESAMPV`. `make profiler-demo gesamp-validate` builds only the profiler side.
 
 ## Run the standalone example
 
@@ -32,6 +34,56 @@ If the screen says **Catcher unavailable**, check the sibling `sdbg.prx` and `DE
 ## Run the profiler example
 
 Copy `dist/SANDSTONEPROFILER` to `PSP/GAME/` and launch **SandstoneProfiler Demo**. Press **Square** to change the CPU workload and **Cross** to record 120 frames. Once it says **Saved capture**, exit with **Start**. Use `python3 tools/prof2chrome.py prof000.bin` on the file from `profiles/` to inspect the timing trace on the PC.
+
+## GE load: how busy is the Graphics Engine?
+
+Sony's devkit profiler has no GE-utilization counter, SN ProDG Tuner has none, and uOFW has none. `gesamp` (`profiler/gesamp.h`) offers two measurements. Both were checked against known answers on a real PSP.
+
+| Measurement | What it tells you | Accuracy on a PSP-3008 (333/166) |
+|---|---|---|
+| **Polling** (`busy_pct`): a thread asks the GE driver for its state (`sceGeDrawSync(1)`) about 1000 times a second | How busy the GE's command reader is | Exact when the GE is the bottleneck: idle 0.00%, fully busy 99.92%, a 50/50 duty 48.9% vs 50.9% |
+| **Frame replay** (`gesamp_request_replay`, or `replay_every`): the frame's own display lists are drawn once more with no CPU in between, and timed | The GE time of that frame, whatever the CPU did | +0.15 to +0.91 points from the true value in all 9 test frames (50 of 50 replays) |
+
+What polling cannot do: when the CPU sends draws one at a time, the GE's command reader waits at the end of the list while the GE is still drawing. Polling then reads about 0% for a GE that is 15–73% busy. Use frame replay for such frames.
+
+| Test frame (truth = the same draws timed as one pre-built list) | truth | polling | frame replay |
+|---|---|---|---|
+| idle / fully busy / 4 ms GE + 4 ms CPU | 0 / 100 / 50.9 | 0.0 / 99.9 / 48.9 | – |
+| CPU-starved: 120 small strips, 60 µs of CPU work after each | 15.4 | 0.0 | **15.5** |
+| CPU-starved, pixel-fill bound: 40 quads of 240×136 px | 46.4 | 0.0 | **47.1** |
+| mixed: 8 big quads + 80 strips | 35.5 | 5.5 | **36.0** |
+| strips and quads alternating | 73.3 | 0.0 | **73.6** |
+
+Four more facts the same runs established:
+- **A GE SIGNAL interrupt fires when the GE reads the command, not when the drawing before it is done.**
+  - With 1.8 ms of drawing ahead of a SIGNAL, the interrupt came at 0.54 ms. FINISH fires at completion.
+  - So per-pass GE times from `sceGuSignal` markers can move up to ~1.3 ms of fill work into the next pass. Only the time from the first marker to FINISH is exact.
+- **The GE reads commands about 1.35 ms ahead of what it draws.**
+  - Per-mesh attribution by vertex address (`gesamp_add_range`, `gesamp_top`) is therefore right only for meshes limited by vertex work. It is off by default.
+- **Polling costs about 23 µs of CPU per sample**, mostly two thread switches. That is 2.2% at the default 1 kHz, and 10.7% at the maximum rate of ~4.6 kHz. GE speed does not change.
+- **Without the stall-address fix the driver never reports "waiting"**, because pspsdk's libgu passes uncached list pointers. `gesamp.mk` adds three linker wraps that fix it.
+
+Enable it next to the profiler, at polling level and 1 kHz:
+
+```make
+include $(SANDSTONE_TOOLS)/profiler/gesamp.mk   # -lsprof + the three --wrap options
+```
+
+```cpp
+#include "gesamp.h"
+
+gesamp_config cfg;
+gesamp_default_config(&cfg);   // priority 0x11, 1000 us, polling only
+cfg.replay_every = 60;         // optional: exact GE time of one frame per second
+gesamp_start(&cfg);            // after sceGuInit; sprof then drives the frame hooks itself
+
+const gesamp_stats *w = gesamp_window_stats();   // last 60 frames: w->busy_pct, w->ub_pct
+const gesamp_replay *r = gesamp_last_replay();   // r->replay_ms, r->pct when r->status == GESAMP_REPLAY_OK
+```
+
+The replay has rules: lists end with `sceGuFinish`, signals use `GU_BEHAVIOR_CONTINUE`, and the frame clears before it draws. The full method, API, rules and both hardware runs are in [docs/gesamp.md](docs/gesamp.md).
+
+The validator is [examples/gesamp-validate](examples/gesamp-validate) (GESAMPV). Its logs and PSP screenshots are in `results/`. [PSPBench](https://github.com/SandstoneDev/PSPBench) ships the same validator as `gesampv/`, with tables in English and Russian.
 
 ## Use in your application
 
