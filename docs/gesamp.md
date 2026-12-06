@@ -164,6 +164,14 @@ int n = gesamp_top(top, 5);
 
 For any span, not only frames, use `gesamp_snapshot()` before and after, then `gesamp_diff()`.
 
+**On exit, call `gesamp_stop()` before `sceGuTerm()` and `sceKernelExitGame()`.** It ends the polling thread (priority 0x11, above a usual main thread) and removes the hooks. Without it the thread keeps polling the GE while the GU and the game shut down. One port that skipped it was found powered off after exiting; the cause is not proven, but there is no reason to leave the thread running.
+
+```c
+gesamp_stop();                        /* before sceGuTerm / sceKernelExitGame, on every exit path */
+sceGuTerm();
+sceKernelExitGame();
+```
+
 ## Cost and knobs
 
 | Knob | Default | Effect |
