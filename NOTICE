@@ -5,6 +5,10 @@ SandstoneDebug and the profiler build on code developed for the WoWee PSP port.
 The inherited license and copyright notice are retained in LICENSE.
 https://github.com/SandstoneDev/WoWee-psp-port
 
+pspmem (memory/) was first written by SandstoneDev for MEMMAP in PSPBench, released
+there under the MIT License, and is included here under this repository's LICENSE.
+https://github.com/SandstoneDev/PSPBench
+
 Build dependencies are provided by PSPDEV and PSPSDK.
 https://github.com/pspdev/pspdev
 https://github.com/pspdev/pspsdk
@@ -13,3 +17,6 @@ The exception import table uses public NID information from ARK-4.
 https://github.com/PSP-Archive/ARK-4
 
 This project is independent of Sony Interactive Entertainment.
+
+The two files memory/pspmem.c and memory/pspmem.h are available under the plain MIT license (SPDX header in each
+file), the same terms as PSPBench; the Additional Restriction in LICENSE does not apply to them.

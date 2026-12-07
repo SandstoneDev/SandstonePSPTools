@@ -1,8 +1,8 @@
 PSP_CONFIG := $(shell command -v psp-config 2>/dev/null)
 
-.PHONY: all debug demo profiler profiler-demo gesamp-validate clean
+.PHONY: all debug demo profiler profiler-demo gesamp-validate memory memory-demo clean
 
-all: demo profiler-demo gesamp-validate
+all: demo profiler-demo gesamp-validate memory-demo
 
 debug:
 	@test -n "$(PSP_CONFIG)" || { echo "Add PSPDEV/bin to PATH first."; exit 1; }
@@ -28,7 +28,19 @@ gesamp-validate: profiler
 	mkdir -p dist/GESAMPV
 	cp examples/gesamp-validate/EBOOT.PBP dist/GESAMPV/
 
+memory:
+	@test -n "$(PSP_CONFIG)" || { echo "Add PSPDEV/bin to PATH first."; exit 1; }
+	$(MAKE) -C memory
+
+memory-demo: memory
+	$(MAKE) -C examples/pspmem-demo
+	mkdir -p dist/PSPMEMDEMO
+	cp examples/pspmem-demo/EBOOT.PBP dist/PSPMEMDEMO/
+
 clean:
+	$(MAKE) -C examples/pspmem-demo clean
+	$(MAKE) -C memory clean
+	rm -f dist/PSPMEMDEMO/EBOOT.PBP
 	$(MAKE) -C examples/gesamp-validate clean
 	rm -f dist/GESAMPV/EBOOT.PBP
 	$(MAKE) -C examples/profiler-demo clean

@@ -4,6 +4,8 @@ SandstoneDebug is a diagnostics library for PSP homebrew. It installs a crash ha
 
 SandstoneProfiler adds main-thread CPU zones, Graphics Engine markers, frame timings and captures for Perfetto. It has its own library and demo. See the [profiler integration guide](docs/profiler.md).
 
+pspmem hands out the memory a user-mode program can get beyond the newlib heap: the 4 MB volatile block, the VRAM above the frame buffers and the 16 KB scratchpad. It gives the volatile block back to the system for sleep and system dialogs. See [Extra memory](#extra-memory-pspmem) below.
+
 **New in 0.2: the profiler measures Graphics Engine load.** The PSP has no hardware counter for it, so the optional `gesamp` module works it out in user mode and reports how busy the GE was. Each number comes with its measured accuracy on a PSP-3008. See [GE load](#ge-load-how-busy-is-the-graphics-engine) below.
 
 ## Build
@@ -14,7 +16,7 @@ Install [PSPDEV v20261101](https://github.com/pspdev/pspdev/releases/tag/v202611
 make
 ```
 
-The build writes `lib/libsdbg.a`, `prx/sdbg.prx` and a ready-to-copy `dist/SANDSTONEDEBUG` folder. It also produces `examples/debug-demo/debug-demo.map`. Use `make debug` to build just the debugger library and PRX. The default build also produces `profiler/libsprof.a`, `dist/SANDSTONEPROFILER` and the GE-load validator `dist/GESAMPV`. `make profiler-demo gesamp-validate` builds only the profiler side.
+The build writes `lib/libsdbg.a`, `prx/sdbg.prx` and a ready-to-copy `dist/SANDSTONEDEBUG` folder. It also produces `examples/debug-demo/debug-demo.map`. Use `make debug` to build just the debugger library and PRX. The default build also produces `profiler/libsprof.a`, `dist/SANDSTONEPROFILER` and the GE-load validator `dist/GESAMPV`. `make profiler-demo gesamp-validate` builds only the profiler side. `make memory` builds `memory/libpspmem.a`, and `make memory-demo` also builds `dist/PSPMEMDEMO`.
 
 ## Run the standalone example
 
@@ -84,6 +86,68 @@ const gesamp_replay *r = gesamp_last_replay();   // r->replay_ms, r->pct when r-
 The replay has rules: lists end with `sceGuFinish`, signals use `GU_BEHAVIOR_CONTINUE`, and the frame clears before it draws. The full method, API, rules and both hardware runs are in [docs/gesamp.md](docs/gesamp.md).
 
 The validator is [examples/gesamp-validate](examples/gesamp-validate) (GESAMPV). Its logs and PSP screenshots are in `results/`. [PSPBench](https://github.com/SandstoneDev/PSPBench) ships the same validator as `gesampv/`, with tables in English and Russian.
+
+## Extra memory: pspmem
+
+`pspmem` (`memory/pspmem.h`) is one allocator for four kinds of memory. Without any kernel code they add about +5.2 MB to the heap:
+
+| Kind | Size | Survives sleep and system dialogs |
+|---|---|---|
+| `PSPMEM_HEAP` | newlib `memalign` / `free` | yes |
+| `PSPMEM_VOLATILE` | 4 MB at 0x08400000 (`sceKernelVolatileMemTryLock`) | **no: the contents are lost every time** |
+| `PSPMEM_SCRATCH` | 16 KB at 0x00010000, opt-in | survives sleep |
+| `PSPMEM_VRAM` | above your frame buffers: 1.2 MB after a 16-bit double buffer + depth | yes |
+
+The rules:
+- The volatile block is a cache and never the only copy of anything.
+- Call `pspmem_poll()` every frame.
+- Wrap every sceUtility dialog in `pspmem_dialog_begin()` / `pspmem_dialog_end()`.
+- Never allocate in partition 5 yourself.
+
+```c
+#include "pspmem.h"
+
+pspmem_config cfg = {0};
+cfg.flags = PSPMEM_USE_SCRATCH;
+cfg.vram_reserved = 0xCC000;                 /* your frame and depth buffers */
+pspmem_init(&cfg);
+void *cache = pspmem_alloc(PSPMEM_VOLATILE, 3 << 20, 64);
+
+for (;;) {
+	if (pspmem_poll() & PSPMEM_EV_REGAINED) { /* the block is back, empty: rebuild the cache */ }
+	if (pspmem_volatile_enter() == 0) { /* use cache */ pspmem_volatile_leave(); }
+}
+
+pspmem_dialog_begin();                       /* before sceUtility*InitStart */
+/* ... run the dialog until NONE ... */
+pspmem_dialog_end();
+```
+
+Link with `-lpspmem -lpspge -lpsppower`. Here is what MEMMAP builds 2 and 4 measured on a PSP-3008 (fw 6.61, ARK, 333/166):
+
+- **Sleep:**
+  - the power callback reports the POWER switch (bit 0x80000000) first, and pspmem gives the block back right there;
+  - SUSPENDING follows 150–200 ms later; `scePowerIsRequest()` only turns 1 at SUSPENDING, which is too late as a signal;
+  - after RESUME_COMPLETE, pspmem takes the block back about 250 ms later;
+  - the volatile contents are lost, because the kernel saves VRAM there; the scratchpad and VRAM keep theirs.
+- **Dialogs:**
+  - with `pspmem_dialog_begin()` before `InitStart`, the message dialog was visible after 496 ms;
+  - opened over a held block, it waited in INIT and appeared 0.5 s after the release;
+  - `pspmem_dialog_end()` took the block back at once.
+- **The partition 5 trap:** one user-mode `sceKernelAllocPartitionMemory(5, ...)`, even freed at once, left every sceUtility dialog stuck in INIT until the program exited. pspmem never does this.
+- **Speed:**
+  - volatile memory is as fast as the heap (cached reads 235 MB/s);
+  - the scratchpad's uncached latency is 46 ns, against 170 ns for DDR;
+  - VRAM reads at 43.5 MB/s uncached from the CPU, and DMA RAM→VRAM runs at 344 MB/s.
+- **Heap reserve:** in today's pspsdk any negative `PSP_HEAP_SIZE_KB` leaves only `PSP_HEAP_THRESHOLD_SIZE_KB` (default 512 KB) outside the heap, so declare the threshold for a real reserve. With ARK's "Use Extra Memory" at MAX, partition 2 is 51 MB (heap ~48 MB with a 4 MB reserve); without it, 24 MB.
+
+The API, the rules and every number are in [docs/pspmem.md](docs/pspmem.md). The measurements come from MEMMAP in [PSPBench](https://github.com/SandstoneDev/PSPBench), which also has the research notes and raw logs.
+
+To run the demo, copy `dist/PSPMEMDEMO` to `PSP/GAME/` and launch **pspmem Demo b1 - extra memory**. The screen shows each kind and the state of the volatile block.
+
+1. Press **Cross** for a system message dialog wrapped in `pspmem_dialog_begin` / `end`.
+2. Slide POWER up briefly, then wake the PSP. The volatile cache is lost and rebuilt, while the scratchpad and VRAM blocks are kept.
+3. Press **Start** to exit.
 
 ## Use in your application
 
