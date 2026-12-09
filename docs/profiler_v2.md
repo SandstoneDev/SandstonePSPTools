@@ -3,9 +3,11 @@
 `profiler/sprof2.h` + `profiler/sprof2.c` are one header and one C file. They record into RAM and write a
 capture only when you ask, between frames. `tools/sprof2.py` reads the capture on the PC.
 
-**Status: prototype.** Every building block was measured on a PSP-3008 first
-([research, sections 11a–11c](PROFILER_V2_RESEARCH.md)). The prototype as a whole is being validated by
-PSPBench PROFV2 (tests C6, C8, C12). The v1 profiler (`sprof.hpp`) and `gesamp` stay as they are.
+**Status: prototype, validated on hardware.** Every building block was measured on a PSP-3008 first
+([research, sections 11a–11c](PROFILER_V2_RESEARCH.md)). The prototype as a whole passed PSPBench PROFV2 on a
+PSP-1000 and a PSP-3008 (C8 frame verdicts and pacing, C9/C10 memory and I/O counters exact, C12 self-cost within
+its estimate, thread shares within 0.5 points of the run clocks). The v1 profiler (`sprof.hpp`) and `gesamp` stay
+as they are.
 
 ## What it records
 
@@ -91,7 +93,7 @@ python tools/sprof2.py compare b41.spr b42.spr
 - Zones shorter than 5 × the zone cost get no compensated value. Parents carry an uncertainty.
 - `funcs` gives the 95% error of every sampled share.
 
-## First port: Uncanny Cat Golf (2026-12-09, not yet run on hardware)
+## First port: Uncanny Cat Golf (2026-12-09, wiring only, not yet run on hardware)
 
 The prototype is wired into the public UCG port (`src/runtime`), behind `make SPROF=1` / `SPROF=2`.
 - Hooks in `sprof_ucg.hpp`:

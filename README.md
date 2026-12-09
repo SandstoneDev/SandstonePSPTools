@@ -6,6 +6,11 @@ SandstoneProfiler adds main-thread CPU zones, Graphics Engine markers, frame tim
 
 pspmem hands out the memory a user-mode program can get beyond the newlib heap: the 4 MB volatile block, the VRAM above the frame buffers and the 16 KB scratchpad. It gives the volatile block back to the system for sleep and system dialogs. See [Extra memory](#extra-memory-pspmem) below.
 
+**New in 0.3: SandstoneProfiler v2 (sprof2), per-pass GE time, CPU performance counters.**
+- `profiler/sprof2.h` + `sprof2.c`: one header and one C file. A verdict per frame (CPU, GE, present, IO), waits by kind, a 1 kHz sampler with thread attribution, counters, memory and Memory Stick counters, spike capture, and an estimate of its own cost. `tools/sprof2.py` reads the captures and exports Perfetto traces. Validated on a PSP-1000 and a PSP-3008 by [PSPBench](https://github.com/SandstoneDev/PSPBench) PROFV2. See [docs/profiler_v2.md](docs/profiler_v2.md).
+- `gesamp` times each GE pass by replaying a **copy** of the frame's display list up to that pass: within about 1 point of the frame time on both consoles (PSPBench PROFGE). Replaying a list patched in place can run empty or ignore the cut, depending on where the list sits in memory. See [docs/gesamp.md](docs/gesamp.md#pass-replay).
+- Kernel-mode research, documented only: the CPU performance counters at 0xBC400000, mapped and verified on both consoles, and the layout of an interrupted thread's saved context. Every register access is listed in [the write table](docs/PROFILER_V2_KERNEL_WRITE_TABLE.md); the details are in [docs/PROFILER_V2_RESEARCH.md](docs/PROFILER_V2_RESEARCH.md).
+
 **New in 0.2: the profiler measures Graphics Engine load.** The PSP has no hardware counter for it, so the optional `gesamp` module works it out in user mode and reports how busy the GE was. Each number comes with its measured accuracy on a PSP-3008. See [GE load](#ge-load-how-busy-is-the-graphics-engine) below.
 
 ## Build
