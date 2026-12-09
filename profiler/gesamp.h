@@ -25,7 +25,9 @@
  *   ub   = 100 - done                            (upper bound: any list active)
  * plus an optional replay probe: the frame's display lists are replayed once
  * with no CPU in the loop and timed (exact GE cost of the frame, see
- * gesamp_request_replay for its rules).
+ * gesamp_request_replay for its rules), and a pass replay probe: prefixes of the
+ * frame up to each pass marker are replayed, giving the GE time of each pass and,
+ * with a 1x1 scissor, its vertex and fill parts (gesamp_request_pass_replay).
  *
  * Hardware verdict (PSP-3008, GESAMPV builds 1+2, 2026-12-05; docs/gesamp.md):
  *   replay probe  within +0.15..+0.91 points of truth in 9 starved/fill-bound/mixed cases;
@@ -140,7 +142,13 @@ enum {
 	GESAMP_REPLAY_ENQUEUE = -5,      /* sceGeListEnQueue failed */
 	GESAMP_REPLAY_BUSY = -6,         /* GE not idle at gesamp_frame_end */
 	GESAMP_REPLAY_NO_WRAPS = -7,     /* no exposure seen from the wraps: lists cannot be captured */
-	GESAMP_REPLAY_CONTEXT = -8       /* sceGeSaveContext failed at frame end: replay skipped */
+	GESAMP_REPLAY_CONTEXT = -8,      /* sceGeSaveContext failed at frame end: replay skipped */
+	GESAMP_REPLAY_PATCH = -9,        /* pass replay: > GESAMP_MAX_PATCH scissor words, or a patched
+	                                    word did not read back as its original after the probe */
+	GESAMP_REPLAY_PASSES = -10,      /* pass replay: more than GESAMP_MAX_PASSES - 1 markers */
+	GESAMP_REPLAY_RUNAWAY = -11      /* the GE was still busy 100 ms after a replay's sync returned:
+	                                    the queue was reset with sceGeBreak (never seen with the
+	                                    signals neutralized; see GESAMP_PASS_KEEP_SIGNALS) */
 };
 
 typedef struct gesamp_replay {
@@ -153,6 +161,9 @@ typedef struct gesamp_replay {
 	float frame_ms;          /* wall time of the armed frame (frame_begin..frame_end) */
 	float pct;               /* replay_ms / frame_ms */
 	unsigned frame;          /* frame index of the measurement */
+	int copied;              /* 1 = the replay ran copies of the lists (the default), 0 = in place */
+	unsigned raw_us;         /* diagnostics: the replay, us, overhead included */
+	unsigned shadow[5];      /* diagnostics: sceGeGetCmd CALL, JUMP, BASE, VADDR, PRIM after the replay */
 } gesamp_replay;
 
 /* Status bits (gesamp_status). Each failure mode has its own bit. */
@@ -216,6 +227,126 @@ void gesamp_reset_drain(void);
  * accumulating blend onto an uncleared target). Adds the frame's GE time once. */
 void gesamp_request_replay(void);
 const gesamp_replay *gesamp_last_replay(void);
+
+/* Copies (since PROFGE b6). Both replay probes run COPIES of the captured top-level lists, each
+ * replay at an address no recent replay used: the signals are NOP NOP in the copy, the cut is
+ * FINISH + END in the copy, the sceGuGetMemory JUMPs are moved into the copy, and the copy is
+ * written through the cache and written back. The application's lists are never changed, except
+ * the SCISSOR words of CALLed sub-lists for the fill split. Why: on a PSP-3008 (PROFGE b5) a
+ * replay of a list whose words had just been patched in place, at the same address, ran nothing
+ * at some list addresses and ignored the cuts at others, while unpatched replays of the same list
+ * were fine; the cause (most likely state the GE keeps per address between lists) is not proven.
+ * The copies need memory: 8 x the lists' size, 64 KB to 1 MB, from memalign; if that fails, or a
+ * list cannot be moved (a JUMP whose BASE must change without a BASE word right before it), the
+ * probe falls back to patching in place and says so in `copied`.
+ *
+ * Pass replay probe: the GE time of each pass, and of its vertex and fill parts.
+ *
+ * Why: a SIGNAL interrupt fires when the GE command reader FETCHES the SIGNAL, and the
+ * reader runs up to ~1.35 ms ahead of the rasterizer (GESAMPV X1/X2). SIGNAL-to-SIGNAL pass
+ * times are therefore shifted by up to that much at every pass boundary.
+ *
+ * Method (prefix replay): arms the NEXT frame like gesamp_request_replay. In gesamp_frame_end
+ * the captured lists are walked; every SIGNAL with GU_BEHAVIOR_CONTINUE whose id is in the pass
+ * range (gesamp_set_pass_ids), followed by END, in a top-level list (not in a CALLed sub-list)
+ * is a pass marker. Segment 0 is everything before the first marker; segment i (i >= 1) starts
+ * at marker i-1 and is named by its id (sprof's convention: sceGuSignal at the start of a pass).
+ * For k = 1..markers the frame is replayed up to marker k-1 only: that SIGNAL word is replaced
+ * IN PLACE by FINISH for the replay (sceGuSignal's END follows it, so the list ends there) and
+ * put back right after. The last prefix is the whole frame. Each replay starts from the
+ * start-of-frame GE context and is timed with sceGeDrawSync(0), enqueue overhead removed:
+ *   prefix_ms[k] = GE time from the frame start to the end of segment k (min of reps)
+ *   pass_ms[k]   = prefix_ms[k] - prefix_ms[k-1]
+ * In place, not in a copy: libgu lists contain absolute JUMPs over sceGuGetMemory data, so a
+ * copy would jump back into the original list. The GE is idle while the word is patched.
+ *
+ * Fill split (GESAMP_PASS_FILL): every prefix is replayed a second time with a 1x1 scissor
+ * (pixel 0,0): a prologue list sets SCISSOR1/2 = 0, and every SCISSOR command in the lists
+ * (sub-lists included) is patched to 0 for those replays. Transform, clipping and culling are
+ * unchanged; almost no pixel is written.
+ *   vtx_ms[k]  = the same difference with the 1x1 scissor (command fetch, vertex fetch,
+ *                transform, clip/cull, scissor reject: the GE's vertex side)
+ *   fill_ms[k] = pass_ms[k] - vtx_ms[k] (rasterization, texture, blend, depth, writes)
+ *
+ * Signals: every CONTINUE SIGNAL + END of the lists (sub-lists too) is turned into NOP NOP for
+ * the replays, and every word is put back and read back afterwards (up to 3 tries). The replays
+ * run without callbacks, so the signals do nothing there, and on a PSP-1000 they broke the cuts
+ * (PROFGE b2: CALLed passes plus two signals back to back). The frame replay does the same.
+ * After every replay the GE must be idle; if it is still busy 100 ms after its sync returned,
+ * the queue is reset with sceGeBreak and the probe stops (GESAMP_REPLAY_RUNAWAY).
+ *
+ * Rules: those of gesamp_request_replay (closed lists, CONTINUE signals, idempotent frame).
+ * Order: in every rep the 1x1 replays run first and the full prefixes last, so the frame ends
+ * redrawn whole (the 1x1 replays write only pixel 0,0, with the frame's own value).
+ * Cost: (markers + 1) x reps x (1 + FILL) partial frames of GE time, in one gesamp_frame_end.
+ * A probe, not a per-frame meter. Differences can be slightly negative for empty segments. */
+#define GESAMP_MAX_PASSES  33   /* segments: 32 markers (sprof's 0x7000..0x701F) + segment 0 */
+#define GESAMP_MAX_PATCH   64   /* scissor words patched by the fill split */
+#define GESAMP_MAX_SIGNALS 128  /* SIGNAL + END pairs neutralized during the replays */
+
+enum {
+	GESAMP_PASS_FILL = 1 << 0,
+	/* Research only: leave the frame's SIGNALs in the replays (build 1/2 behaviour). On a
+	 * PSP-1000, a frame with CALLed passes and two signals back to back then ignored the later
+	 * FINISH cuts, and once the GE was still drawing after its sync returned (PROFGE b2). */
+	GESAMP_PASS_KEEP_SIGNALS = 1 << 1,
+	/* Research only: before every replay, run (untimed) a small list that CALLs a sub-list and
+	 * returns, to reset whatever the GE keeps between lists (PROFGE b5, PSP-3008 G5). */
+	GESAMP_PASS_FLUSH = 1 << 2,
+	/* Research only: patch the captured lists in place, as builds 1-5 did (the default since b6
+	 * replays fresh copies). On a PSP-3008 the in-place way replayed nothing at some list
+	 * addresses (PROFGE b5). */
+	GESAMP_PASS_IN_PLACE = 1 << 3,
+	/* Research only: put every copy at the same address (tests whether address reuse is the
+	 * trigger). */
+	GESAMP_PASS_COPY_SAME = 1 << 4
+};
+
+typedef struct gesamp_pass_replay {
+	int status;              /* GESAMP_REPLAY_* */
+	int context;             /* 1 = start-of-frame context restored before every replay */
+	unsigned frame;
+	unsigned lists, words;
+	unsigned flags;          /* as requested */
+	unsigned reps;
+	unsigned passes;         /* segments = markers + 1 */
+	unsigned patched;        /* scissor words patched (GESAMP_PASS_FILL) */
+	unsigned signals;        /* SIGNAL + END pairs turned into NOP NOP for the replays */
+	int copied;              /* 1 = the replays ran copies of the lists (the default), 0 = in place */
+	unsigned full_raw_us[8]; /* diagnostics: the whole-frame replay of every rep, us, overhead included */
+	unsigned shadow[5];      /* diagnostics: sceGeGetCmd CALL, JUMP, BASE, VADDR, PRIM after the last
+	                            whole-frame replay (where the GE stopped) */
+	unsigned ge_late;        /* replays after which the GE was still busy when its sync returned
+	                            (it went idle within 100 ms); 0 expected */
+	int restored;            /* 1 = every patched word read back as its original afterwards */
+	float frame_ms;          /* wall time of the armed frame (frame_begin..frame_end) */
+	float replay_ms;         /* GE time of the whole frame (the last prefix), min of reps */
+	float replay_max_ms;     /* ... max of reps (spread = max - min) */
+	float vtx_replay_ms;     /* whole frame with the 1x1 scissor */
+	float overhead_ms;       /* enqueue + sync of one empty list (subtracted) */
+	float probe_ms;          /* wall time of the whole probe (the CPU waits) */
+	int id[GESAMP_MAX_PASSES];          /* SIGNAL id starting segment i; -1 for segment 0 */
+	float prefix_ms[GESAMP_MAX_PASSES]; /* frame start .. end of segment i */
+	float pass_ms[GESAMP_MAX_PASSES];   /* GE time of segment i */
+	float vtx_ms[GESAMP_MAX_PASSES];    /* vertex side of segment i (GESAMP_PASS_FILL) */
+	float fill_ms[GESAMP_MAX_PASSES];   /* pass_ms - vtx_ms (GESAMP_PASS_FILL) */
+} gesamp_pass_replay;
+
+/* reps: replays per prefix, the minimum is kept (0 = 3, at most 8). flags: GESAMP_PASS_*. */
+void gesamp_request_pass_replay(unsigned reps, unsigned flags);
+const gesamp_pass_replay *gesamp_last_pass_replay(void);
+/* SIGNAL ids that mark passes, inclusive (default 0..0xFFFF: every CONTINUE signal).
+ * sprof's passes: gesamp_set_pass_ids(0x7000, 0x701F). */
+void gesamp_set_pass_ids(unsigned lo, unsigned hi);
+
+/* Diagnostic trace of the replay probes (NULL = off, the default). fn is called from
+ * gesamp_frame_end between GE operations, always with the GE idle and every list word in
+ * its original state except the cut being described: "overhead", "frame:check" (status,
+ * lists), "frame:replay", "frame:done", "pass:check" (status, markers | patches << 16),
+ * "pass:replay" (k | mode << 8 | rep << 16, lists; mode 0 = 1x1 scissor), "pass:restore",
+ * "pass:done" (status, restored). For crash hunting: fn may write a file (slow). */
+typedef void (*gesamp_trace_fn)(const char *what, unsigned a, unsigned b);
+void gesamp_set_trace(gesamp_trace_fn fn);
 
 /* Stall-fix switch (testing: 0 = raw libgu stall pointers, firmware never reports STALLING). */
 void gesamp_set_stall_fix(int on);
