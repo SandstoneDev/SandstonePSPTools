@@ -8,6 +8,8 @@ Tags used throughout, as in PSPBench:
 - **[M]**: measured on a real PSP by us (PSPBench, GESAMPV or a port's hardware run).
 - **[S]**: from a source: official docs, uOFW, pspsdk, a profiler's own manual or code.
 - **[I]**: our inference or estimate. It has to be measured before it is used.
+- **[RE]**: read in our disassembly of the kernel modules of the public retail 6.61 update (our own description; no
+  firmware code here).
 
 PPSSPP numbers appear nowhere in this document. The emulator answers only yes/no questions, such as "does it
 run", "does the converter read the file" or "is an API callable from this context".
@@ -164,14 +166,14 @@ We do both: compensate coarse zones and refuse to instrument tiny ones.
 
 | Fact | Consequence | Tag |
 |---|---|---|
-| ALLEGREX CP0 has only **Count** (free-running, one per cycle) and **Compare** (raises timer interrupt IP7) as timing registers. No performance-counter registers in CP0 | No cycle counter in user mode: `mfc0` is privileged | [S] ALLEGREX User's Manual §6.2.2–6.2.3 |
-| User code reads time only through syscalls: `sceKernelGetSystemTimeLow` (1 µs, u32), `…Wide` (u64), `sceRtcGetCurrentTick` | Every timestamp costs a syscall: **`GetSystemTimeLow` 564 ns = 186 cycles** (p99 657 ns), `…Wide` 817 ns, `sceRtcGetCurrentTick` 980 ns, `gettimeofday` 7.3 µs. A plain syscall (`GetThreadId`) is 535 ns | [M] PROFCAL b1, PSP-3008 |
+| CP0 **Count** counts CPU cycles, and **`syscall 0x10` returns it in user mode**: syscall codes 0-63 go straight to the interrupt manager's primary table without a mode check, and entry 0x10 is `mfc0 $v0, $9; eret`. 94 cycles per call (282 ns at 333 MHz vs 563 ns for `sceKernelGetSystemTimeLow`; 427 vs 813 ns at 222 MHz), exactly 1 count per CPU cycle, monotonic over 100,000 calls. Count is CPU-busy cycles: in idle the firmware lowers the CPU clock ratio (0xBC200000) around `halt`, so Count barely moves while the CPU sleeps (2.4-2.7 M per second of `sceKernelDelayThread`) | This replaces "no cycle counter in user mode". Compute zones can use Count with a 94-cycle overhead; zones that wait (sleep, sync, I/O) must still use the system timer. Inline `.set noreorder; syscall 0x10; nop` (never in a delay slot; clobbers `$v0 $v1 $t4 $t7 $at`); skip it in PPSSPP, which treats it as an HLE syscall | [M] SCCOUNT on PSP-1000 and PSP-3008; [RE] interruptman and threadman 6.61; [S] uOFW `interruptman/interruptman.c` |
+| User code reads time only through syscalls: `sceKernelGetSystemTimeLow` (1 µs, u32), `…Wide` (u64), `sceRtcGetCurrentTick` | Every system-timer timestamp costs a syscall: **`GetSystemTimeLow` 564 ns = 186 cycles** (p99 657 ns), `…Wide` 817 ns, `sceRtcGetCurrentTick` 980 ns, `gettimeofday` 7.3 µs. A plain syscall (`GetThreadId`) is 535 ns | [M] PROFCAL b1, PSP-3008 |
 | The ALLEGREX has no hit-under-miss: a D-cache miss stalls the pipeline until the line is filled | A DDR miss is pure stall: 218 ns = 72 cycles at 333 MHz, 71 PLL cycles at every clock | [S] §3 "Data Cache Miss Interlock", [M] MEMBENCH, MEBENCH |
 | A separate memory-mapped **profiler block** at 0xBC400000: enable plus counters for system and CPU cycles, four stall classes, sleep, bus access, uncached/cached loads and stores, I-miss, D-miss, D-writeback, COP0/FPU/VFPU instructions | Kernel access only. 32-bit, so the CPU cycle counter wraps every ~12.9 s at 333 MHz | [S] pspsdk `src/debug/profiler.c` (21 registers), uOFW PSPTEK |
 | sdbg.prx reads that block every 50 ms on hardware; 20 words are safe; reading word 0x50 killed the reading kernel thread silently on its first tick (PSP-3000) | Use 20 words. The two published register orders disagree by one register: calibrate before labelling | [M] |
 | A user thread sampling at 1 kHz costs ~23 µs per sample, mostly two context switches; the rate saturates at ~4.6 kHz | Thread-based samplers cost 2.2% at 1 kHz | [M] GESAMPV |
 | `sceKernelDelayThread(n)` for small n sleeps ~220 µs (215–243 µs median); `(0)` is bimodal (7 or ~219 µs) | A sampler thread cannot run faster than ~4.5 kHz | [M] MEBENCH |
-| One empty `kuKernelCall` costs 124 µs | Calling a kernel reader through kubridge per zone is impossible; a real syscall export is needed for per-phase counter reads | [M] MEBENCH |
+| One empty `kuKernelCall` costs 124 µs. Why: ARK's bridge calls `sctrlKernelSetUserLevel` twice per call, and each of those looks up a function by NID and flushes the whole D- and I-cache | Calling a kernel reader through kubridge per zone is impossible; a real syscall export is needed for per-phase counter reads. Besides the time, each call evicts the cache before the next measured window | [M] MEBENCH; [S] ARK-5 `SystemControl/src/kubridge.c`, `sctrl.c` |
 | Kernel threads below the game's priority get no CPU during heavy frames: sdbg's counter thread at 0x30 missed exactly the loaded frames | Every sampler runs above the main thread (0x11–0x12) | [M] |
 | `sceKernelReferThreadRunStatus` (user mode) returns a thread's `runClocks`, `intrPreemptCount`, `threadPreemptCount`, `waitType`, `waitId` | Per-thread CPU time without instrumentation | [S] pspsdk `pspthreadman.h`; accuracy unmeasured |
 | `sceKernelReferSystemStatus` returns idle clocks, `threadSwitchCount`, `comesOutOfIdleCount` | CPU load (already used) and thread switches per frame | [S]; switches unmeasured |
@@ -181,6 +183,18 @@ We do both: compensate coarse zones and refuse to instrument tiny ones.
 | uOFW's interrupt entry saves the interrupted context into a frame and keeps a pointer to it; EPC is read through the CP0 control registers | A kernel handler can in principle read the interrupted PC from that frame. Offsets must be verified for firmware 6.61 | [S] uOFW `interruptman/start.S` |
 | CPU bus contention: with the GE drawing vertices from RAM, CPU RAM work runs at 0.27–0.46 of its solo speed; with vertices in VRAM, CPU VRAM access drops the GE to 0.20–0.26 | Zone times move with GE load. Code changes and contention must be told apart | [M] MEMBENCH |
 | PSP-1000 and PSP-3008 run at the same speed at 333 (GEBENCH within 0.34%, memory within 2%); the PSP-1000 has 32 MB, 2 MB VRAM only, ARK "443" = 440 MHz there | Overhead numbers should match on both; memory budgets differ | [M] PSPBench §10 |
+
+### 6.1 The firmware's own thread profiler (retail 6.61)
+
+- Retail 6.61's threadman contains a hardware-counter profiler (per-thread and global modes), switched on only by
+  DIP-switch bits at boot (PSPLink's `profmode` used them). In per-thread mode the dispatcher saves and reloads all
+  21 counter words, **including 0xBC400050**, on every thread switch and pauses counting during exceptions
+  (CP0 control register 25). [RE]; [S] pspsdk `pspthreadman.h`, PSPLink `profmode`
+- On a retail console with ARK it is off, measured with read-only kernel access (TPROF, PSP-3008):
+  `sceKernelReferThreadProfiler/GlobalProfiler` = 0, ctrl 25 = 0, TCB+60 = 0, 0xBC000030 = 0, in the main and a
+  second thread, before and after K1 enabled the counters. So it does not distort K1 windows. [M]
+- Not used by sprof2: enabling it means the firmware touches 0x50 on every switch. A narrower option (the global-mode
+  bits of 0xBC000030 only, then user-mode reads of the counter window) is designed but not approved or run.
 
 ## 7. Hot functions: five ways to find them on a PSP
 
@@ -883,7 +897,8 @@ over two lists; VB (vertex-bound), J16 (fill-bound) and a frame without markers.
   (left by the context restore), JUMP/BASE/VADDR/PRIM were the frame's: the GE never ran our list. b5's own `frame_list`
   sat at +0, so G1 failed for F3c/F3k/F3a/VB/J16 (F3, F3s, NOMK passed) and G3 counted 1000 empty replays as ok. Common
   factor of every failure: a replay of a list at the address where its words had just been patched in place for a cut.
-  Mechanism not proven (most likely state the GE keeps per address between lists).
+  Mechanism not proven at the time; found later (stale D-cache line written back by `sceGeRestoreContext`), see
+  [gesamp.md](gesamp.md), "Why an in-place replay can come back empty or without cuts".
 - **Build 6**: gesamp replays fresh **copies** of the top-level lists (cut and signal NOPs in the copy, `sceGuGetMemory`
   JUMPs moved, written through the cache and written back; 8 × the lists' size, 64 KB–1 MB, memalign; in place as a
   fallback, reported in `copied`). G3 fails a probe whose whole-frame replay is under 90 % of the frame's truth (over 110 % only counted as "slow"). G5
@@ -898,8 +913,8 @@ over two lists; VB (vertex-bound), J16 (fill-bound) and a frame without markers.
 - **Build 6 on the PSP-1000** (2026-12-10, same addresses as the PSP-3008 run): no FAIL row, `copied` = 1 everywhere,
   G3 1000/1000 (0 empty, 0 slow), G5 copies 12/12 and fixed-address copies 12/12; in place failed in exactly the same
   cell (F3k@+0, empty). With identical addresses on both models the in-place failure follows the layout, not the model.
-- **Verdict**: the pass replay (copies) is validated on the PSP-3008 and the PSP-1000 at 333/166 for G1–G3. Open:
-  the in-place mechanism (research only now); b1's power-off on the PSP-1000 was never reproduced.
+- **Verdict**: the pass replay (copies) is validated on the PSP-3008 and the PSP-1000 at 333/166 for G1–G3. The
+  in-place mechanism is found since (gesamp.md; the PSP-1000 matrix is pending); b1's power-off on the PSP-1000 was never reproduced.
 
 ## 11k. PROFV2 build 5 on the PSP-1000 (2026-12-09): memory, IO and the two-thread case
 
@@ -1054,7 +1069,9 @@ Clock 332.0 MHz. Files: PSPBench `results/profk/psp1000_b1/`. [M]
 ## 12. Open questions and risks
 
 - **Timer cost.** Measured: 564 ns per `sceKernelGetSystemTimeLow`, so a zone costs ~1.2 µs (section 11a). A
-  cheaper time source would need a kernel export; not worth it while zones stay per phase.
+  cheaper time source exists without a kernel export: `syscall 0x10` returns CP0 Count in 94 cycles (282 ns at
+  333 MHz) [M] SCCOUNT, PSP-1000 and PSP-3008. It counts CPU-busy cycles only (it nearly stops while the CPU
+  sleeps), so it suits compute zones; zones that wait keep the system timer (section 6).
 - **Sampler cost.** 12.7–25 µs per sample is close to a thread switch. Why it falls with the rate is open (b2).
 - **Interrupt context.** `sceKernelGetThreadId` fails in a VTimer handler, `sceKernelGetSystemTimeLow` works
   [M]. Thread identity comes from wait markers (section 7); threads that block outside marked waits break it.

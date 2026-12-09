@@ -112,6 +112,11 @@ The prototype is wired into the public UCG port (`src/runtime`), behind `make SP
 ## Limits of the prototype
 
 - Zones and the frame model live on the main thread only. Other threads give run clocks, waits and samples.
+- Timestamps come from `sceKernelGetSystemTimeLow` (1 µs, 564 ns per call). A cheaper source is measured but not
+  used yet: `syscall 0x10` returns CP0 Count in user mode, 94 cycles per call (282 ns at 333 MHz), 1 count per CPU
+  cycle, on a PSP-1000 and a PSP-3008 ([research, section 6](PROFILER_V2_RESEARCH.md#6-hardware-facts-that-bound-the-design)).
+  Count is CPU-busy cycles: it nearly stops while the CPU sleeps, so only compute zones could use it; waits keep
+  the system timer.
 - A zone's time includes any time a higher-priority thread ran inside it; samples and run clocks do not.
 - The sampler's timer tends to fire at the wake of a thread that sleeps in `sceKernelDelayThread`, before that
   thread runs. Raw samples under-count it by 1.3–1.7 points. `summary` corrects this by default: a "nobody"

@@ -12,8 +12,9 @@
 (PSPBench PROFK1, PROFK2A b1), на железе ещё не запускались. K2b не одобрен и не собран.**
 
 Status (2026-12-10): **K1 and K2a approved and built**. PROFK1 b1 and PROFK2A b1 ran on a PSP-1000 (research section
-11n). PROFK1 b2 (kernel half unchanged; b1's power-off was an FPU trap in its own test code) ran clean:
-every tested counter is where the pspsdk order puts it. **K2b is not approved and not built.** PSPBench `profk/README.md` holds the run
+11n). PROFK1 b2 (kernel half unchanged; b1's power-off was an FPU trap in its own test code) ran clean on **both**
+consoles, the PSP-1000 and the PSP-3008, and K2a ran on the PSP-3008 too: every tested counter is where the pspsdk
+order puts it. **K2b is not approved and not built.** PSPBench `profk/README.md` holds the run
 instructions and the access list of the built code.
 
 Two delivery changes from the plan below. The accesses themselves are unchanged.
@@ -35,7 +36,8 @@ the kernel half makes. User-mode PROFCAL and PROFV2 are unaffected.
 ## Common frame
 
 - **Delivery**: a small kernel PRX, `sprofk.prx`, next to the EBOOT. It is loaded the way `sdbg.prx` already is
-  (ARK's kubridge `kuKernelLoadModule`), and unloaded at exit.
+  (`sceKernelLoadModule` into a kernel partition, see `lib/sdbg.c`; an earlier version of this table said kubridge
+  `kuKernelLoadModule`, which sdbg does not use), and unloaded at exit.
 - **Interface**: one syscall export per item, called from the user library. `kuKernelCall` costs 124 µs per call
   [M MEBENCH] and is not used on any hot path.
 - **Scope**: only the registers and memory named below.
@@ -70,8 +72,9 @@ It answers "is this zone memory-bound?" directly.
 - Any counter register, for writing. Nothing is cleared: windows are differences of snapshots, the method sdbg.prx
   settled on after zeroing corrupted a second reader.
 
-**Precedent on hardware:** `sdbg.prx` performs exactly K1-R0..W1 and K1-R1 (20 words) every 50 ms on a PSP-3000,
-from its kernel thread.
+**Precedent on hardware:** `sdbg.prx` performs K1-W1 and K1-R1 (20 words) every 50 ms on a PSP-3000, from its
+kernel thread. It does not keep the original value: on exit it writes 0 to 0xBC400000 instead of restoring it
+(`prx/sdbg_prx.c`). PROFK does K1-R0 and restores the original value (K1-W2).
 
 **First test (PROFK K1):** identify each register with known loads, each alone:
 - N L1 hits;
