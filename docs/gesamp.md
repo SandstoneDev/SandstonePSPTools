@@ -1,6 +1,6 @@
 # gesamp: a GE-load meter for PSP homebrew
 
-The PSP has no hardware counter for Graphics Engine (GE) utilization. It is not in the devkit `profiler.h`, not in SN ProDG Tuner and not in uOFW. `gesamp` derives GE load in user mode, without kernel code or raw register reads. It is an optional module of SandstoneProfiler (`profiler/gesamp.h`, `gesamp.c`, `gesamp_wrap.c`).
+The PSP has no hardware counter for Graphics Engine (GE) utilization. uOFW documents none. `gesamp` derives GE load in user mode, without kernel code or raw register reads. It is an optional module of SandstoneProfiler (`profiler/gesamp.h`, `gesamp.c`, `gesamp_wrap.c`).
 
 Status: measured on a PSP-3008 at 333/166 in two runs (GESAMPV builds 1 and 2, 2026-12-05). Build 2 is the release build; its table is below. What to use:
 

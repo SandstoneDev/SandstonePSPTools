@@ -44,7 +44,7 @@ Copy `dist/SANDSTONEPROFILER` to `PSP/GAME/` and launch **SandstoneProfiler Demo
 
 ## GE load: how busy is the Graphics Engine?
 
-Sony's devkit profiler has no GE-utilization counter, SN ProDG Tuner has none, and uOFW has none. `gesamp` (`profiler/gesamp.h`) offers two measurements. Both were checked against known answers on a real PSP.
+The PSP has no hardware GE-utilization counter, and uOFW documents none. `gesamp` (`profiler/gesamp.h`) offers two measurements. Both were checked against known answers on a real PSP.
 
 | Measurement | What it tells you | Accuracy on a PSP-3008 (333/166) |
 |---|---|---|

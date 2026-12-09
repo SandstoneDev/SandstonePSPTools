@@ -1,8 +1,7 @@
 /*
  * gesamp - user-mode GE load sampler for SandstoneProfiler (optional module).
  *
- * The PSP has no hardware GE-utilization counter (not in the devkit profiler.h,
- * not in ProDG Tuner, not in uOFW). gesamp derives GE load from what user mode
+ * The PSP has no hardware GE-utilization counter (uOFW documents none). gesamp derives GE load from what user mode
  * can see:
  *
  *  (a) a sampler thread polls sceGeDrawSync(1): 2 = DRAWING (the command front
