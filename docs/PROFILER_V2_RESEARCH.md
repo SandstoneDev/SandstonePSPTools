@@ -190,7 +190,7 @@ We do both: compensate coarse zones and refuse to instrument tiny ones.
   DIP-switch bits at boot (PSPLink's `profmode` used them). In per-thread mode the dispatcher saves and reloads all
   21 counter words, **including 0xBC400050**, on every thread switch and pauses counting during exceptions
   (CP0 control register 25). [RE]; [S] pspsdk `pspthreadman.h`, PSPLink `profmode`
-- On a retail console with ARK it is off, measured with read-only kernel access (TPROF, PSP-3008):
+- On a retail console with ARK it is off, measured with read-only kernel access (TPROF, PSP-1000 and PSP-3008):
   `sceKernelReferThreadProfiler/GlobalProfiler` = 0, ctrl 25 = 0, TCB+60 = 0, 0xBC000030 = 0, in the main and a
   second thread, before and after K1 enabled the counters. So it does not distort K1 windows. [M]
 - Not used by sprof2: enabling it means the firmware touches 0x50 on every switch. A narrower option (the global-mode
@@ -914,7 +914,7 @@ over two lists; VB (vertex-bound), J16 (fill-bound) and a frame without markers.
   G3 1000/1000 (0 empty, 0 slow), G5 copies 12/12 and fixed-address copies 12/12; in place failed in exactly the same
   cell (F3k@+0, empty). With identical addresses on both models the in-place failure follows the layout, not the model.
 - **Verdict**: the pass replay (copies) is validated on the PSP-3008 and the PSP-1000 at 333/166 for G1–G3. The
-  in-place mechanism is found since (gesamp.md; the PSP-1000 matrix is pending); b1's power-off on the PSP-1000 was never reproduced.
+  in-place mechanism is found since (gesamp.md; measured on both models); b1's power-off on the PSP-1000 was never reproduced.
 
 ## 11k. PROFV2 build 5 on the PSP-1000 (2026-12-09): memory, IO and the two-thread case
 
