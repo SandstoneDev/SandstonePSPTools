@@ -6,6 +6,20 @@ SandstoneProfiler adds main-thread CPU zones, Graphics Engine markers, frame tim
 
 pspmem hands out the memory a user-mode program can get beyond the newlib heap: the 4 MB volatile block, the VRAM above the frame buffers and the 16 KB scratchpad. It gives the volatile block back to the system for sleep and system dialogs. See [Extra memory](#extra-memory-pspmem) below.
 
+**New in 0.4: hardware counters per zone, capture version 3.**
+- `profiler/sprof2_hw.c` (optional, needs ARK) gives the CPU's hardware counters per frame and per zone: cycles,
+  memory stall, cache misses. They are read in user mode through a window that a small kernel call opens once and
+  closes at exit. This tells a compute-bound zone (about 1% stall) from a memory-bound one (about 91%).
+  - `tools/hwcheck.py` checks a linked program's machine code for exactly those kernel accesses.
+  - Checked on a PSP-1000 and a PSP-3008 by PSPBench PROFV2 builds 6–8.
+- Capture version 3:
+  - CPU/GE accounting that stays right with a CPU/GE pipeline (`sprof_ge_time`);
+  - a GE cause breakdown in one run (`sprof_gediag_start`; a 1-pixel scissor gives the fill share);
+  - a capture per scene (`sprof_scene`);
+  - run-header notes and the heap minimum.
+- `profiler/sprof2_log.c`: a session log that survives a hang, plus a watchdog file. See
+  [docs/profiler_v2.md](docs/profiler_v2.md).
+
 **New in 0.3: SandstoneProfiler v2 (sprof2), per-pass GE time, CPU performance counters.**
 - `profiler/sprof2.h` + `sprof2.c`: one header and one C file. A verdict per frame (CPU, GE, present, IO), waits by kind, a 1 kHz sampler with thread attribution, counters, memory and Memory Stick counters, spike capture, and an estimate of its own cost. `tools/sprof2.py` reads the captures and exports Perfetto traces. Validated on a PSP-1000 and a PSP-3008 by [PSPBench](https://github.com/SandstoneDev/PSPBench) PROFV2. See [docs/profiler_v2.md](docs/profiler_v2.md).
 - `gesamp` times each GE pass by replaying a **copy** of the frame's display list up to that pass: within about 1 point of the frame time on both consoles (PSPBench PROFGE). Replaying a list patched in place can run empty or ignore the cut, depending on where the list sits in memory. See [docs/gesamp.md](docs/gesamp.md#pass-replay).

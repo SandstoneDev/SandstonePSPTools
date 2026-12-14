@@ -87,7 +87,7 @@ A large port's profiling (PSP-3008) found gaps; these calls fill them. They are 
 /* 1. the GE time of the frame, from your GE measurement (e.g. gesamp): busy share x frame, and an exact replay */
 sprof_ge_time(busy_us, replay_us_or_0);
 /* 2. a scene change, between frames: the previous scene's capture is saved if it had >= scene_min_frames (30) */
-sprof_scene("cosmic_wall");
+sprof_scene("level_2");
 /* 3. run-header lines in every capture */
 sprof_note("ark_cpu", "333");
 /* 4. GE cause breakdown: name your render toggles and give a function that applies one (-1 = normal) */
