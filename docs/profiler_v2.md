@@ -79,6 +79,118 @@ IO wait, so do not also mark it by hand. Remove your own wraps of these function
 **Spikes**: `cfg.spike_x10 = 20` freezes the recorder when a frame takes more than 2× the median of the
 last 32. The capture then holds the frames up to the spike.
 
+## What a real game asked for (capture version 3, 2026-12-15)
+
+A large port's profiling (PSP-3008) found gaps; these calls fill them. They are all optional.
+
+```c
+/* 1. the GE time of the frame, from your GE measurement (e.g. gesamp): busy share x frame, and an exact replay */
+sprof_ge_time(busy_us, replay_us_or_0);
+/* 2. a scene change, between frames: the previous scene's capture is saved if it had >= scene_min_frames (30) */
+sprof_scene("cosmic_wall");
+/* 3. run-header lines in every capture */
+sprof_note("ark_cpu", "333");
+/* 4. GE cause breakdown: name your render toggles and give a function that applies one (-1 = normal) */
+static const char *const toggles[] = { "noshadow", "notrans", "notex", "tinytex", "nofog", "scissor1" };
+sprof_gediag_start(toggles, 6, 30, 2, apply_toggle, NULL);
+/* 5. a session log that survives a hang, and a watchdog file */
+sprof_log_open("ms0:/.../session.txt", "ms0:/.../WATCH.TXT", 2000, 1000);
+sprof_log("scene %s loaded\n", name);
+sprof_log_tick(frame_index, "play");   /* between frames */
+```
+
+- **CPU/GE accounting with a pipeline.**
+  - With `sprof_ge_time` the summary uses the overlap formula, which stays right when the CPU builds frame N
+    while the GE draws N−1:
+    - CPU work = frame − GE wait − vblank wait;
+    - GE busy = your value;
+    - overlap = CPU work + GE busy − frame;
+    - GE idle = frame − GE busy.
+  - Signed arithmetic, clamped at 0. A GE busy up to 5% over the frame counts as the whole frame (measurement
+    noise); beyond that the frame is counted as invalid and left out.
+  - Checked on a PSP-3008 with a real pipeline (PROFV2 b8): GE-bound and CPU-bound frames are told apart, and the
+    overlap equals the shorter side.
+  - The summary names the formula it used and how many frames were pipelined (GE done before the list was built;
+    flagged by the device).
+  - The device's verdict also uses the GE time when it has it.
+- **Scenes.**
+  - `sprof_scene` saves the previous scene's frames.
+  - A scene shorter than `scene_min_frames` is dropped, so it never lands under the next scene's name.
+  - `sprof_shutdown` saves what is left (`save_on_shutdown`, default on), so a scene that ends early still has a
+    profile.
+- **GEDIAG.**
+  - The steps run baseline, toggle 0, baseline, toggle 1, …, `frames_per_step` frames each, `rounds` times. Each
+    frame is tagged with its step.
+  - `summary` gives each toggle's GE time and its delta against the baselines; the first 3 frames of every step are
+    dropped (`--gediag-skip`).
+  - A toggle named `scissor…` (a 1-pixel scissor) is read as the fill share: about how much of the GE time is
+    pixel work.
+  - Toggling inside one run can change the game's path (draw counts); compare the draws counter, and trust only
+    medians.
+- **Session log** (`sprof2_log.c`):
+  - an open file's size in the FAT is updated only on close, so a hang loses everything since the open;
+  - `sprof_log_tick`, called between frames, appends with one open / write / close every 2 s and rewrites the
+    watchdog file every second;
+  - `sprof_log_set_busy` postpones writes while the port says USB is active.
+- **Heap and run header:**
+  - each frame records the free bytes inside the malloc arena, and the capture keeps the run's lowest free space
+    and lowest largest free block;
+  - the battery is written only with `run_header_battery = 1` (personal data: never publish such a capture).
+- **Per draw:** `summary --per draws` divides a zone's hardware counters by a frame counter. For example, the
+  cycles and misses of `ge_build` per draw call.
+- **Chaining runs on 6.61 + ARK:** a user EBOOT's `sceKernelLoadExec` always fails with 0x80020149 (a port's
+  chain runs, 2026-12-15). Use ARK's `sctrlKernelLoadExecVSHMs2` to start the next EBOOT.
+
+## Hardware counters (optional, sprof2_hw.c)
+
+The ALLEGREX counter block (cycles, memory stalls, cache misses, loads, stores), read from user mode through the
+counter window of write-table item K3. It needs ARK (kubridge); everything else in sprof2 stays user mode.
+
+```c
+#include "sprof2.h"                 /* link sprof2_hw.c (compile it with -G0) and -lpspkubridge */
+
+sprof_init(&cfg);
+sprof_hw_config hc;
+sprof_hw_default_config(&hc);       /* 8 words per frame, 4 per zone: cycles, stall, I-miss, D-miss */
+int state = sprof_hw_attach(&hc);   /* SPROF_HW_WINDOW or SPROF_HW_OFF */
+
+/* in your exit callback (HOME), before sceKernelExitGame: */
+sprof_hw_close();
+```
+
+- **Window (normal state):**
+  - every frame keeps the deltas of 8 counter words (~1.4 µs per snapshot, 2 per frame);
+  - every zone keeps cycles, memory stall, I-miss and D-miss (+~0.45 µs per zone);
+  - `sprof_hw_zone_counters(0)` turns the per-zone reads off at run time.
+- **Health check:**
+  - word 0 (the enable) is read every frame;
+  - if it was cleared, the frame is flagged invalid and the counters are enabled again once, at the next frame
+    boundary.
+- **Suspend:**
+  - sprof2_hw registers its own power callback and closes the window and stops the counters before a suspend;
+  - after the resume it re-opens only if the bus register reads 0 again; otherwise the state goes off, logged.
+- **No fallback:** if the window cannot open, the counters are off.
+  - The kernel-snapshot fallback (one `kuKernelCall` per frame) was removed after its PSP-1000 run, research
+    section 11p.
+  - The kernel is called only at attach, close, a re-enable after a failed health check, and suspend/resume.
+- **Emulator:** in PPSSPP the state is off, and the capture says why.
+- **Kernel accesses:**
+  - only those of write-table item K3: the bus register 0xBC000030 (read; bits 8–9 set only if it reads 0;
+    restored), and the counter enable (K1);
+  - never 0x50, never a write through the window;
+  - `tools/hwcheck.py` checks a linked ELF for exactly that (`psp-objdump -d game.elf > game.dis; python
+    tools/hwcheck.py game.dis`).
+
+**In `summary`:**
+- the state and every transition;
+- per-frame medians of the counter words and the memory-stall share of the cycles;
+- CPU frames with stall > 40% counted as memory-bound;
+- a per-zone table: self values per call, minus the empty-zone and per-sample counter footprints calibrated at
+  attach; stall %; D-miss and I-miss per 1,000 cycles.
+
+**Mixed zones:** the counters are global, and the share of calls during which another registered thread changed
+state is shown as "mixed".
+
 ## Read a capture
 
 ```sh

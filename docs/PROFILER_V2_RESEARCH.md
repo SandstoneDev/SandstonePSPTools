@@ -1066,6 +1066,150 @@ Clock 332.0 MHz. Files: PSPBench `results/profk/psp1000_b1/`. [M]
 - In the syscall phase the EPC is in kernel text (0x88023ad4, Status 0x8603), and 39 of 64 samples have the
   branch-delay bit set.
 
+## 11o. K3 in sprof2 and PROFV2 build 6 (built 2026-12-10, not yet run on hardware)
+
+The owner approved write-table item K3 after the TPROF b3 bench of a separate kernel-research project passed on both consoles:
+- with bits 8–9 of 0xBC000030 set, the counter block reads from user mode at 0x5C400000;
+- a 20-word snapshot costs 454 cycles.
+
+The owner's choices:
+- suspend/resume uses the strict variant: close before suspend, re-open only if the register reads 0;
+- the kernel fallback is off by default;
+- per-zone words: cycles, stall, D-miss, I-miss.
+
+- **sprof2_hw.c** (optional module; sprof2.c keeps no kernel dependency and gets null-checked hooks):
+  - kernel mode only in `k_open` / `k_close` / `k_reenable` / `k_snap` / `k_clear`, through `kuKernelCall`;
+  - user reads of the window are guarded by a read flag, so a close on another thread (HOME, power callback) waits
+    for a read in flight;
+  - states: window, kernel (opt-in), off, plus a flag for invalid frames;
+  - transitions are logged in the capture (HWEV);
+  - frame deltas go to HWFR, zone deltas to HWZN; calibration (snapshot, per-zone cost, empty-zone and per-sample
+    counter footprints) goes to HWCF.
+- **tools/hwcheck.py** checks a linked ELF against K3 with a may-dataflow over each function's control-flow graph
+  (delay slots, branch-likely, calls).
+  - On sprof2_hw it passes.
+  - Five injected violations were all caught: a store to 0xBC000034, a store to counter word 1, a window load at
+    +0x50, a store through the window, a store at 0xBC400050.
+  - PROFV2's build stops on a violation.
+- **PROFV2 b6:**
+  - the build 5 scenarios run with the counters attached, so C12's A/B now includes their cost in the estimate;
+  - then H1–H4 and H7 (README);
+  - H5 is the close on X and on HOME;
+  - H6 (L held) uses kernel snapshots only.
+- PPSSPP, booleans only: the state is off (emulator) and the capture says so; every build 5 scenario and C12 pass;
+  sprof2.py reads the new chunks.
+
+## 11p. PROFV2 build 6 on the PSP-1000 (2026-12-10): the window passes; the fallback is removed (build 7)
+
+Clock 332 MHz. Files: PSPBench `results/profv2/psp1000_b6/` (log, prof000–037, PROFV2_b6.sym). [M]
+
+**Runs A (exit by X) and B (exit by HOME), the window path: everything passes.**
+
+| test | result |
+|---|---|
+| H1, frame deltas minus an empty frame | l1load ×1.0004, chase ×1.0014, uncload ×1.0003, imiss ×1.0085, wb ×1.0023 |
+| H1, zone deltas | chase ×1.0012, imiss ×1.0072 |
+| H2, stall share | ALU 0.94% and 1.02%, chase 91.36% |
+| H3, per-zone cost | +555 and +554 µs measured, 570 µs estimated |
+| H4, health check | 1 re-enable, 1 invalid frame |
+| H5, close | bus register read back 0 after X and after HOME |
+| H7, main ALU zone with a memory-bound worker | 32.05% and 31.46% stall; 1.1% without |
+| C8, C9, C10 | exact |
+| C12, with the counters on | +351 µs (estimate 324–434) and +355 µs (316–430): pass |
+
+- Frame snapshot 600 ns; per-zone counters +1,425 ns per zone. On hardware the per-zone reads cost more than
+  planned, but they are counted in the estimate.
+- The PC report on these captures:
+  - H2: ALU 0.9% stall, chase 91.4% stall, 13.7 D-misses per 1,000 cycles;
+  - H7: 124 calls of the main zone, exactly 50% flagged "mixed" (the 62 frames with the worker).
+
+**Run C (H6, kernel-snapshot fallback) was broken, and the fallback is removed in build 7.**
+- **It read nothing.** The bench attached the fallback with the default configuration, whose `kernel_fallback` is
+  0. So `k_open` was called with "do not open the window" but without "start the counters". The enable was never
+  set, and every `k_snap` returned −2 before touching the hardware. That gives 2,352 "kernel errors" (one per
+  frame) and 0 H1 frames.
+- **0x7FFFFFFF** is the sentinel `k_close` returns when the window was not open. In that state `k_close` writes
+  nothing: neither K3-W2 nor K1-W2 ran.
+- **So run C's only kernel-side activity** was one read of 0xBC000030 (K3-R0) and ~2,360 `kuKernelCall` round trips
+  to functions that returned at once. No hardware write at all.
+- **The power-off** of the first run-C attempt happened during that. Its cause is not known.
+  - The only kernel-side difference from runs A/B is the per-frame `kuKernelCall`, which the window path does
+    only at attach, close and re-enable.
+  - **Build 7** removes the fallback: no `k_snap`, no K1-R1, no `kernel_fallback`, no H6. No path now calls the
+    kernel once per frame.
+  - The disassembly of build 7 shows `kuKernelCall` only in open_window, close_all, `hw_frame_begin` (the
+    health-check re-enable, after a failed check only) and the H4 bench call.
+
+**Build 7 on the PSP-1000 (run A, exit by X): everything passes again.** Files: PSPBench
+`results/profv2/psp1000_b7/`. [M]
+- H1: l1load ×1.0004, chase ×1.0016 (zone ×1.0013), uncload ×1.0003, imiss ×1.0086 (zone ×1.0072), wb ×1.0024.
+- H2: 1.04% / 91.36%. H3: +550 µs against 568 estimated. H4: 1 re-enable, 1 invalid frame.
+- H5: read-back 0. H7: 32.04% / 1.14%.
+- No kernel errors; C12 passes.
+
+**Build 7 on the PSP-3008 (runs A and B, 331.3 MHz): everything passes; K3 is validated on both consoles.** Files:
+PSPBench `results/profv2/psp3008_b7/`. [M]
+- Frame snapshot 600 ns; per-zone counters +1,420–1,430 ns per zone.
+- H1: l1load ×1.0004, chase ×1.0016 (zone ×1.0013), uncload ×1.0003, imiss ×1.0087 (zone ×1.0073), wb ×1.0024.
+- H2: 1.00% / 91.37%. H3: +551 µs against 568–572 estimated. H4 passes. H5: read-back 0 after X; run B ends by HOME.
+- H7: 32.1% / 1.2%.
+- C12: +359 and +353 µs against 316–483 estimated.
+
+## 11q. What a large port needed (2026-12-15): capture version 3
+
+A large port (private) ran sprof v1 + gesamp on a PSP-3008 at 333 MHz (its reports of 2026-12-08, -11 and -15). Six
+gaps, with what sprof2 now does:
+
+| # | gap | sprof2 / sprof2.py |
+|---|---|---|
+| 1 | With the CPU/GE pipeline (C1), "GE wait = frame − CPU − present" went negative, as unsigned ~4.29e9, and "CPU" absorbed the overlap | `sprof_ge_time`; the overlap formula (signed, clamped, invalid frames counted, formula named); a pipelined-frame flag; `ge_tail` can no longer underflow |
+| 2 | `ge_build` ~28 µs per draw, `direct` ~110 ms: compute or memory? | K3 per-zone counters (stall %, misses) plus `summary --per draws`; needs a port run with sprof2_hw |
+| 3 | GEDIAG with a restart per toggle | `sprof_gediag_start`: toggles in one run, tagged steps, a per-toggle GE delta, the scissor-1px fill share |
+| 4 | A level that ended at ~340 frames left no profile: capture only after 480 frames or on a spike | `sprof_scene`, the save at shutdown, short scenes dropped instead of mislabelled |
+| 5 | The session log lost its tail on a hang (the FAT size is updated on close) | `sprof2_log.c`: close and reopen every 2 s between frames, a WATCH file, nothing during USB |
+| 6 | Battery and clocks added to the port's header by hand; no heap minimum | `RUNH`: lowest free heap and largest block; battery opt-in; `sprof_note` for ARK settings |
+
+- **Checked in PPSSPP**, booleans only, with a scratch program:
+  - scene A saved, short scene B dropped, scene C saved at shutdown;
+  - notes in the header;
+  - pipelined frames flagged;
+  - two GEDIAG toggles over 80 frames, then the normal rendering restored. The summary gives exactly the
+    planned deltas (50% and 37.5%) and the fill share.
+  - The log has 5 writes and the watchdog file is current.
+- Older captures (v1/v2) still read. Capture version 3 adds 5 words per frame and the chunks RUNH / SCEN / NOTE /
+  GDIA.
+- **Needs hardware:**
+  - items 1–3 through a port that calls `sprof_ge_time` from gesamp and wires its GEDIAG toggles;
+  - item 5's hang behaviour (pull the battery mid-run, then read the log tail);
+  - a PROFV2 build with a real GEDIAG scenario (sprite count and a 1-pixel scissor) once the PSP-3008 has run b7.
+- **PROFV2 b8** (built 2026-12-15, not yet run on hardware) holds those known-answer tests (`pipetests.c`):
+  - G1: GEDIAG with half the sprites (−50% ±5) and a 1-pixel scissor (fill share ≥ 85%);
+  - P1 / P2: a real CPU/GE pipeline, GE-bound and CPU-bound (frame = the longer, overlap = the shorter);
+  - each test is a scene; run-header notes; session.txt and WATCH.TXT.
+- **What PPSSPP showed:**
+  - the flow completes, frames are flagged pipelined (125 of 125), and the reports read right. The GE times
+    there are meaningless (the emulator's GE is nearly free), so G1 fails there by design.
+  - The first PPSSPP run hung: the pipeline test sized its list from the measured GE time per sprite, ~1 µs in
+    the emulator, and asked for 10,000 sprites, overflowing the 256 KB list. It is capped at 200 now.
+  - The new watchdog file showed where the program stopped (the last phase before the hang) without a debugger.
+
+**PROFV2 b8 on the PSP-3008 (2026-12-15): everything passes.** Files: PSPBench `results/profv2/psp3008_b8/`. [M]
+- The GE costs 272 µs per full-screen sprite, so P1 used 73 sprites and P2 51.
+- **G1 (GEDIAG):** baseline 21.77 ms of GE. Half the sprites: 10.92 ms (49.8% saved, against 50 planned). 1-pixel
+  scissor: 0.25 ms, a fill share of 98.8%. Full-screen flat sprites are nearly all pixel work, as expected.
+- **P1 (GE-bound pipeline):** CPU 14.00 ms, GE 19.87 ms. Frame 19.80 ms, overlap 14.46 ms; 120 of 120 frames
+  flagged pipelined.
+- **P2 (CPU-bound):** CPU 20.00 ms, GE 13.89 ms. Frame 20.42 ms, overlap 13.87 ms; 120 of 120 pipelined.
+- **sprof2.py on the scenes agrees:** P1 limited by GE (122 frames), P2 by CPU (125 frames), overlap = the shorter
+  side.
+  - **A fix it needed:** in P1 the serially calibrated GE time is 0.4% longer than the frame. The first tool
+    version dropped those frames as "GE busy > frame". A GE busy within 5% of the frame now counts as the whole
+    frame.
+- **The log:** session.txt has 14 lines ending "tests done"; WATCH.TXT shows the last phase (P2), 4 writes,
+  0 failures.
+- H1–H5 and C12 pass as in build 7 (C12: +307 µs against 261–479).
+- **Still open:** the power-pull test of the log (run D).
+
 ## 12. Open questions and risks
 
 - **Timer cost.** Measured: 564 ns per `sceKernelGetSystemTimeLow`, so a zone costs ~1.2 µs (section 11a). A

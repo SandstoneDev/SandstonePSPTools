@@ -35,6 +35,10 @@ FRAME_FMT = "<9I4I5I4II16i2I"
 FRAME_SIZE = struct.calcsize(FRAME_FMT)
 FRAME_FMT2 = FRAME_FMT + "10I"          # capture version 2: memory and I/O counters, heap state
 FRAME_SIZE2 = struct.calcsize(FRAME_FMT2)
+FRAME_FMT3 = FRAME_FMT2 + "5I"          # capture version 3: the port's GE time, GEDIAG step, free heap bytes
+FRAME_SIZE3 = struct.calcsize(FRAME_FMT3)
+VBLANK_US = 16683                       # 59.94 Hz, as sprof2.c
+FR_PIPELINED = 2                        # frame flag: GE done came before the list was built (CPU/GE pipeline)
 REATTR_US = 100                         # see reattribute()
 EV_FMT = "<IIHBB"
 SMP_FMT = "<IIBBH6I"
@@ -49,11 +53,12 @@ def _str(b, o):
 def load(path):
     data = Path(path).read_bytes()
     magic, ver, build, _ = struct.unpack_from("<4I", data, 0)
-    if magic != 0x32525053 or ver not in (1, 2):
-        raise ValueError(f"{path}: not a SPR2 v1/v2 capture")
+    if magic != 0x32525053 or ver not in (1, 2, 3):
+        raise ValueError(f"{path}: not a SPR2 v1/v2/v3 capture")
     cap = {"build": build, "version": ver, "zones": [], "counters": [], "threads": [], "frames": [], "events": [],
            "samples": [], "twaits": []}
-    ffmt, fsize = (FRAME_FMT2, FRAME_SIZE2) if ver >= 2 else (FRAME_FMT, FRAME_SIZE)
+    ffmt, fsize = ((FRAME_FMT3, FRAME_SIZE3) if ver >= 3 else (FRAME_FMT2, FRAME_SIZE2) if ver >= 2
+                   else (FRAME_FMT, FRAME_SIZE))
     o = 16
     while o + 8 <= len(data):
         tag = data[o:o + 4].decode("ascii", "replace")
@@ -104,14 +109,54 @@ def load(path):
                     cap["frames"][-1].update(allocs=v[41], frees=v[42], alloc_bytes=v[43], live_blocks=v[44],
                                              heap_used=v[45], max_free=v[46], io_calls=v[47], io_bytes=v[48],
                                              io_us=v[49], io_main_us=v[50])
+                if ver >= 3:
+                    cap["frames"][-1].update(ge_busy=v[51], ge_replay=v[52], gediag=v[53], heap_free=v[54])
         elif tag == "EVNT":
             cap["events"] = [struct.unpack_from(EV_FMT, p, q) for q in range(0, n - 11, 12)]
         elif tag == "SMPL":
             cap["samples"] = [struct.unpack_from(SMP_FMT, p, q) for q in range(0, n - 35, 36)]
         elif tag == "TWAI":
             cap["twaits"] = [struct.unpack_from("<IIBBH", p, q)[:4] for q in range(0, n - 11, 12)]
+        elif tag == "RUNH":                    # version 3: run header
+            v = struct.unpack_from("<8I", p)
+            cap["runh"] = dict(heap_free_min=v[1], max_free_min=v[2], battery=v[3], battery_mv=v[4], ac=v[5],
+                               reason=v[6])
+        elif tag == "SCEN":
+            cap["scene"] = p.decode("utf-8", "replace")
+        elif tag == "NOTE":
+            cap["notes"] = [ln for ln in p.decode("utf-8", "replace").split("\n") if ln]
+        elif tag == "GDIA":
+            cnt, fps, rounds = struct.unpack_from("<3I", p)
+            q, names = 12, []
+            for _ in range(cnt):
+                nm, q = _str(p, q)
+                names.append(nm)
+            cap["gdia"] = dict(names=names, fps=fps, rounds=rounds)
+        elif tag == "HWCF":                    # hardware counters (sprof2_hw.c), chunk version 1
+            v = struct.unpack_from("<16I", p)
+            fp_s = struct.unpack_from("<20i", p, 64)
+            fp_z = struct.unpack_from("<20i", p, 144)
+            fw = struct.unpack_from("<8I", p, 224)
+            zw = struct.unpack_from("<4I", p, 256)
+            cap["hw"] = dict(ver=v[0], state=v[1], frame_mask=v[2], zone_mask=v[3], bus_seen=v[4], enable_orig=v[5],
+                             c_snap=v[6], c_zone=v[7], c_ksnap=v[8], fp_samples=v[9], reenables=v[10],
+                             invalid=v[11], fw=list(fw[:v[12]]), zw=list(zw[:v[13]]), zone_on=v[14],
+                             kernel_fallback=v[15], fp_sample=[x / 10.0 for x in fp_s],
+                             fp_zone=[x / 10.0 for x in fp_z], events=[], frames=[], zones=[])
+        elif tag == "HWEV" and "hw" in cap:
+            cap["hw"]["events"] = [struct.unpack_from("<5I", p, q) for q in range(0, n - 19, 20)]
+        elif tag == "HWFR" and "hw" in cap:
+            cap["hw"]["frames"] = [struct.unpack_from("<9I", p, q) for q in range(0, n - 35, 36)]
+        elif tag == "HWZN" and "hw" in cap:
+            cap["hw"]["zones"] = [struct.unpack_from("<5I", p, q) for q in range(0, n - 19, 20)]
         elif tag == "END ":
             break
+    hw = cap.get("hw")
+    if hw:
+        if len(hw["frames"]) == len(cap["frames"]):
+            for f, h in zip(cap["frames"], hw["frames"]):
+                f["hw"] = h
+        hw["by_event"] = {z[0]: z[1:1 + len(hw["zw"])] for z in hw["zones"]}
     reattribute(cap, REATTRIBUTE)
     return cap
 
@@ -202,6 +247,208 @@ def zone_stats(cap, frames):
     return incl, selfs, calls, desc
 
 
+
+HW_NAMES = {1: "systemck", 2: "cycles", 3: "internal", 4: "mem stall", 5: "copz", 6: "vfpu", 7: "sleep", 8: "bus",
+            9: "unc load", 10: "unc store", 11: "load", 12: "store", 13: "I-miss", 14: "D-miss", 15: "D-wback",
+            16: "cop0", 17: "FPU", 18: "VFPU", 19: "local bus"}
+HW_STATES = ["off", "window", "kernel"]
+HW_REASONS = {1: "opened", 2: "refused: bus register not 0", 3: "word 0 not 1 after opening", 4: "re-enabled",
+              5: "closed before suspend", 6: "re-opened after resume", 7: "resume: bus register not 0, not opened",
+              8: "closed", 9: "kuKernelCall failed", 10: "emulator", 11: "forced kernel snapshots",
+              12: "enable cleared (bench test)"}
+MEM_BOUND = 0.40                        # stall share of the cycles above which a CPU frame is called memory-bound
+
+
+def hw_report(cap, frames, per=None):
+    """hardware counters: state and transitions, per-frame medians and ratios, per-zone table"""
+    hw = cap.get("hw")
+    if not hw:
+        return
+    st = HW_STATES[hw["state"]] if hw["state"] < 3 else hw["state"]
+    print()
+    print(f"hardware counters: state {st}; bus register seen 0x{hw['bus_seen']:08X}, enable original "
+          f"0x{hw['enable_orig']:08X}; snapshot {hw['c_snap']} ns, zone +{hw['c_zone']} ns, kernel snapshot "
+          f"{hw['c_ksnap']} ns; re-enables {hw['reenables']}, invalid frames {hw['invalid']}")
+    for t, a, b, why, val in hw["events"]:
+        print(f"  event t {t / 1e6:9.3f} s: {HW_STATES[a] if a < 3 else a} -> {HW_STATES[b] if b < 3 else b}: "
+              f"{HW_REASONS.get(why, why)} (0x{val:08X})")
+    fw = hw["fw"]
+    good = [f for f in frames if "hw" in f and not (f["hw"][0] & 5)]
+    if good and fw:
+        med = {w: pct([f["hw"][1 + k] for f in good], .5) for k, w in enumerate(fw)}
+        kern = sum(1 for f in good if f["hw"][0] & 2)
+        print(f"  per frame (median of {len(good)} valid frames{', kernel snapshots' if kern else ''}): " +
+              "  ".join(f"{HW_NAMES.get(w, w)} {med[w]}" for w in fw))
+        if 2 in fw and 4 in fw:
+            ratio = [f["hw"][1 + fw.index(4)] / f["hw"][1 + fw.index(2)] for f in good if f["hw"][1 + fw.index(2)]]
+            cpu = [f for f in good if f["verdict"] == 1 and f["hw"][1 + fw.index(2)]]
+            mb = sum(1 for f in cpu if f["hw"][1 + fw.index(4)] / f["hw"][1 + fw.index(2)] > MEM_BOUND)
+            print(f"  memory stall share of the cycles: median {100 * pct(ratio, .5):.1f}%; CPU frames memory-bound "
+                  f"(stall > {100 * MEM_BOUND:.0f}%): {mb} of {len(cpu)}")
+    zw = hw["zw"]
+    by = hw["by_event"]
+    if not zw or not by:
+        return
+    ev = cap["events"]
+    # samples per zone instance (main thread, that zone open), and other threads' wait edges (mixed zones)
+    sm = sorted((s_[0], s_[3]) for s_ in cap["samples"] if s_[-1] == 0 or s_[2] == 0)
+    st_t = [x[0] for x in sm]
+    edges = sorted([w[0] for w in cap["twaits"] if w[2] != 0] + [w[1] for w in cap["twaits"] if w[2] != 0])
+    fps, fpz = hw["fp_sample"], hw["fp_zone"]
+    acc = defaultdict(lambda: [0] * len(zw))
+    rows = defaultdict(list)
+    per_frame = defaultdict(dict)        # zone -> frame index -> summed self counters (for --per)
+    ev_frame = {}
+    for fi, f in enumerate(frames):
+        for i in range(f["ev_first"], f["ev_first"] + f["ev_count"]):
+            ev_frame[i] = fi
+    first = frames[0]["ev_first"] if frames else 0
+    last = frames[-1]["ev_first"] + frames[-1]["ev_count"] if frames else 0
+    for i, e in enumerate(ev):
+        t0, t1, zid, depth, kind = e
+        if kind != 0:
+            continue
+        d = by.get(i)
+        child = acc.pop(depth + 1, [0] * len(zw))
+        if d is None:
+            acc[depth] = acc[depth]           # this zone has no record: its parent's self stays inclusive of it
+            continue
+        incl = [((x - fpz[w]) if x > fpz[w] else 0) for x, w in zip(d, zw)]
+        a, b = bisect.bisect_left(st_t, t0), bisect.bisect_right(st_t, t1)
+        nsmp = sum(1 for k in range(a, b) if sm[k][1] == zid)
+        incl = [max(0, x - nsmp * fps[w]) for x, w in zip(incl, zw)]
+        self_ = [max(0, x - c) for x, c in zip(incl, child)]
+        acc[depth] = [x + y for x, y in zip(acc[depth], incl)]
+        if first <= i < last:
+            j = bisect.bisect_left(edges, t0)
+            mixed = j < len(edges) and edges[j] <= t1
+            rows[zid].append((self_, mixed))
+            fi = ev_frame.get(i)
+            if fi is not None:
+                fsum = per_frame[zid].setdefault(fi, [0] * len(zw))
+                for k in range(len(zw)):
+                    fsum[k] += self_[k]
+    if not rows:
+        return
+    names = [z[0] for z in cap["zones"]]
+    head = "  ".join(f"{HW_NAMES.get(w, w):>9s}" for w in zw)
+    print(f"  per zone, self, median per call (minus the empty-zone and per-sample footprints):")
+    print(f"    {'zone':28s} {'calls':>6s}  {head}  {'stall%':>6s} {'D/kcyc':>6s} {'I/kcyc':>6s} {'mixed':>6s}")
+    for zid, rs in sorted(rows.items(), key=lambda kv: -pct([r[0][0] for r in kv[1]], .5)):
+        meds = [pct([r[0][k] for r in rs], .5) for k in range(len(zw))]
+        cyc = meds[zw.index(2)] if 2 in zw else 0
+        if cyc < 1000:                    # too few cycles for a meaningful share
+            cyc = 0
+        def per_k(w):
+            return f"{1000 * meds[zw.index(w)] / cyc:6.1f}" if cyc and w in zw else f"{'-':>6s}"
+        stall = f"{100 * meds[zw.index(4)] / cyc:5.1f}%" if cyc and 4 in zw else f"{'-':>6s}"
+        mixed = sum(1 for r in rs if r[1])
+        nm = names[zid] if zid < len(names) else str(zid)
+        print(f"    {nm[:28]:28s} {len(rs):6d}  " + "  ".join(f"{v:9.0f}" for v in meds) +
+              f"  {stall:>6s} {per_k(14)} {per_k(13)} {100 * mixed / len(rs):5.0f}%")
+    if per:
+        cn = [c[0] for c in cap["counters"]]
+        if per not in cn:
+            print(f"  --per {per}: no such counter (have: {', '.join(cn) or 'none'})")
+            return
+        ci = cn.index(per)
+        print(f"  per {per} (a zone's counters summed over the frame / {per} in that frame, median over frames):")
+        print(f"    {'zone':28s} {'frames':>6s}  {head}")
+        for zid, fr in sorted(per_frame.items(), key=lambda kv: kv[0]):
+            vals = [(sums, frames[fi]["counters"][ci]) for fi, sums in fr.items() if frames[fi]["counters"][ci] > 0]
+            if not vals:
+                continue
+            meds = [pct([sm_[k] / c for sm_, c in vals], .5) for k in range(len(zw))]
+            nm = names[zid] if zid < len(names) else str(zid)
+            print(f"    {nm[:28]:28s} {len(vals):6d}  " + "  ".join(f"{v:9.1f}" for v in meds))
+
+
+
+def accounting(frames, fus):
+    """CPU / GE split. With the GE time from the port (sprof_ge_time) the overlap formula applies, which stays right
+    with a CPU/GE pipeline: CPU work = frame - GE wait - vblank wait; GE busy = the port's value; overlap = CPU work
+    + GE busy - frame (both busy at once); GE idle = frame - GE busy. Signed arithmetic, clamped at 0; a GE busy up to 5% over
+    the frame is taken as the whole frame (measurement noise); beyond that the frame is counted as invalid. Without the GE time only the waits are known."""
+    pipe = sum(1 for f in frames if f.get("flags", 0) & FR_PIPELINED)
+    have = [(f, fu) for f, fu in zip(frames, fus) if f.get("ge_busy")]
+    if not have:
+        print(f"CPU/GE: waits only (the port gave no GE time: sprof_ge_time); CPU work = frame - GE wait - vblank "
+              f"wait; {pipe} frames pipelined (GE done before the list was built)")
+        return
+    cw, gb, ov, gi, rp = [], [], [], [], []
+    invalid = gebound = vsync = 0
+    for f, fu in have:
+        g = f["ge_busy"]
+        if g > fu * 1.05:
+            invalid += 1                       # more than 5% over the frame: not a measurement error
+            continue
+        g = min(g, fu)                         # within 5%: the GE was busy the whole frame (PROFV2 b8 P1: a serial
+                                               # calibration of 19.87 ms against 19.80 ms frames)
+        c = max(0, fu - f["wait"][0] - f["wait"][1])
+        cw.append(c)
+        gb.append(g)
+        ov.append(max(0, c + g - fu))
+        gi.append(fu - g)
+        if fu <= VBLANK_US * 1.05 and f["wait"][1] > 500:
+            vsync += 1                         # fits one vblank and waits for it: neither CPU nor GE limits it
+        else:
+            gebound += g > c
+        if f.get("ge_replay"):
+            rp.append(f["ge_replay"])
+    n = len(cw)
+    print(f"CPU/GE: overlap formula (GE time given in {len(have)} of {len(frames)} frames; {invalid} invalid: GE busy > "
+          f"frame + 5%; {pipe} pipelined)")
+    if n:
+        print(f"  median ms: CPU work {pct(cw, .5) / 1000:.2f}  GE busy {pct(gb, .5) / 1000:.2f}  overlap "
+              f"{pct(ov, .5) / 1000:.2f}  GE idle {pct(gi, .5) / 1000:.2f}" +
+              (f"  GE by replay {pct(rp, .5) / 1000:.2f} ({len(rp)} frames)" if rp else ""))
+        print(f"  limited by: GE {gebound} frames, CPU {n - gebound - vsync} frames (the longer of CPU work and GE "
+              f"busy), vsync {vsync} frames (fit one vblank and wait for it)")
+
+
+def gediag_report(cap, frames, args):
+    """GE cause breakdown: each toggle's GE time against the baselines next to it (the first frames of every step
+    are dropped: a toggle reaches the GE one frame later with a pipeline)"""
+    gd = cap.get("gdia")
+    if not gd:
+        return
+    skip = getattr(args, "gediag_skip", 3)
+    names = gd["names"]
+    def ge_of(f):
+        return f.get("ge_replay") or f.get("ge_busy") or 0
+    steps = defaultdict(list)          # (round, code) -> GE times
+    frame_ms = defaultdict(list)
+    for f in frames:
+        g = f.get("gediag", 0)
+        code, idx, rnd = g & 0xFF, (g >> 8) & 0xFF, g >> 16
+        if not code or idx < skip:
+            continue
+        steps[(rnd, code)].append(ge_of(f))
+        frame_ms[(rnd, code)].append((f["t_end"] - f["t_begin"]) & 0xFFFFFFFF)
+    if not steps:
+        return                         # the GEDIAG run is in another capture
+    src = "GE replay" if any(f.get("ge_replay") for f in frames) else ("GE busy" if any(f.get("ge_busy") for f in frames)
+                                                                       else "nothing (no sprof_ge_time): frame time only")
+    print(f"GEDIAG ({len(names)} toggles, {gd['fps']} frames per step, {gd['rounds']} rounds, first {skip} frames of "
+          f"each step dropped; GE time from {src}):")
+    base = [pct(v, .5) for (r, c), v in steps.items() if c == 1 and v]
+    base_frame = [pct(v, .5) for (r, c), v in frame_ms.items() if c == 1 and v]
+    b = pct(base, .5) if base else 0
+    bf = pct(base_frame, .5) if base_frame else 0
+    print(f"  {'toggle':20s} {'GE ms':>8s} {'delta':>8s} {'% of GE':>8s} {'frame ms':>9s} {'delta':>8s}")
+    print(f"  {'(baseline)':20s} {b / 1000:8.2f} {'':>8s} {'':>8s} {bf / 1000:9.2f}")
+    for k, nm in enumerate(names):
+        vs = [pct(v, .5) for (r, c), v in steps.items() if c == 2 + k and v]
+        fs = [pct(v, .5) for (r, c), v in frame_ms.items() if c == 2 + k and v]
+        if not vs:
+            continue
+        g, fm = pct(vs, .5), pct(fs, .5)
+        share = 100.0 * (b - g) / b if b else 0.0
+        print(f"  {nm[:20]:20s} {g / 1000:8.2f} {(g - b) / 1000:+8.2f} {share:7.1f}% {fm / 1000:9.2f} {(fm - bf) / 1000:+8.2f}")
+        if "scissor" in nm.lower() and b and share > 0:
+            print(f"    -> the 1-pixel scissor removes almost all pixel work: fill (pixels) is about {share:.0f}% of the "
+                  f"GE time, the rest is vertices, state and commands")
+
 def cmd_summary(cap, args):
     frames = frame_slice(cap, args.frames, args.warmup)
     env, cal = cap.get("env", {}), cap.get("cal", {})
@@ -211,6 +458,16 @@ def cmd_summary(cap, args):
     print(f"calibration ns: timer {cal.get('timer')}  zone {cal.get('zone')} (best {cal.get('zone_best')})  zone inner "
           f"{cal.get('inner')}  hook pair {cal.get('hook')}  sample {cal.get('sample')} register-only / "
           f"{cal.get('sample_mem')} memory workload  wait pair {cal.get('wait')}  run clocks {cal.get('runclk')}")
+    rh = cap.get("runh")
+    if rh or cap.get("scene") or cap.get("notes"):
+        why = {0: "saved by the port", 1: "scene change", 2: "shutdown"}.get(rh["reason"], rh["reason"]) if rh else "-"
+        print(f"scene '{cap.get('scene', '')}' ({why})" + (
+            f"; lowest free space inside the malloc arena {rh['heap_free_min'] / 1024:.0f} KB, lowest largest free block "
+            f"{rh['max_free_min'] / 1024:.0f} KB" if rh and rh["heap_free_min"] != 0xFFFFFFFF else "") + (
+            f"; battery {rh['battery']}% {rh['battery_mv']} mV, external power {rh['ac']}"
+            if rh and rh["battery"] != 0xFFFFFFFF else ""))
+        for ln in cap.get("notes", []):
+            print(f"  note: {ln}")
     if not frames:
         return
     fus = [(f["t_end"] - f["t_begin"]) & 0xFFFFFFFF for f in frames]
@@ -242,6 +499,8 @@ def cmd_summary(cap, args):
     for f in frames:
         vc[f["verdict"]] += 1
     print("verdict: " + ", ".join(f"{VERDICTS[v] if v < len(VERDICTS) else v}: {n}" for v, n in sorted(vc.items())))
+    accounting(frames, fus)
+    gediag_report(cap, frames, args)
     print(f"profiler's own cost per frame: median {pct(prof, .5):.0f} us  p95 {pct(prof, .95):.0f} us  "
           f"({100 * pct(prof, .5) / max(1, pct(fus, .5)):.1f}% of the median frame)"
           + (f"; up to {pct(prof_hi, .5):.0f} us if the code refills its cache after each sample" if extra_ns else ""))
@@ -292,6 +551,7 @@ def cmd_summary(cap, args):
                   f"{pct([f['io_us'] for f in io_frames], .5) / 1000:.2f} ms ({pct([f['io_main_us'] for f in io_frames], .5) / 1000:.2f} ms on the main thread); "
                   f"worst {max(f['io_us'] for f in io_frames) / 1000:.2f} ms")
 
+    hw_report(cap, frames, getattr(args, "per", None))
     incl, selfs, calls, desc = zone_stats(cap, frames)
     cz = cal.get("zone", 0) / 1000.0
     ci = cal.get("inner", 0) / 1000.0
@@ -447,6 +707,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("summary"); s.add_argument("capture"); s.add_argument("--frames"); s.add_argument("--warmup", type=int, default=0)
+    s.add_argument("--per", help="also give each zone's hardware counters per unit of this counter (e.g. draws): "
+                   "the zone's sum in a frame / the counter's value in that frame, median over frames")
+    s.add_argument("--gediag-skip", type=int, default=3, dest="gediag_skip",
+                   help="frames dropped at the start of every GEDIAG step (default 3)")
     s.add_argument("--raw", action="store_true", help="keep 'nobody' samples just before another thread's wake as they are "
                    "(by default they go to that thread, see reattribute())")
     s.add_argument("--reattribute", action="store_true", help=argparse.SUPPRESS)   # the default since 2026-12-10

@@ -149,3 +149,15 @@ thread's saved context. Its word 14 is EPC, 13 Status, 16 Cause, 45 `$sp`, 47 `$
     THREADS-like case (the wake bias of the user sampler);
   - pass: shares within ±1/√k, syscall time as `<kernel>`, no fault in 10 minutes, per-sample cost reported.
 - No hardware register is written.
+
+## K3 status (2026-12-10)
+
+- **Approved:** by the owner, active since TPROF b3 passed on the PSP-1000 and the PSP-3008.
+- **Access table:** the header of `profiler/sprof2_hw.c` lists every K3 access (it comes from a separate kernel-research project, not published).
+- **Implementation:** `profiler/sprof2_hw.c`, under the owner's strict suspend/resume rule.
+- **Kernel accesses:** exactly the K3 rows and K1-R0/W1/W2.
+  - The kernel-snapshot fallback (K1-R1 once per frame) was removed in PROFV2 build 7 (research section 11p): no
+    path calls the kernel per frame.
+  - After `k_close` (K3-W2), 0xBC000030 is read back once for the log, as TPROF's W4 did.
+- **Check:** `tools/hwcheck.py` runs on every PROFV2 build.
+- **Status:** PROFV2 b7 (fallback removed) passed every window test (H1–H5, H7) on the PSP-1000 and on the PSP-3008.

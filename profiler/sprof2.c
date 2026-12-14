@@ -73,7 +73,11 @@ typedef struct {
 	/* capture version 2: memory and Memory Stick counters (sprof2_wrap.c), heap state */
 	uint32_t allocs, frees, alloc_bytes, live_blocks, heap_used, max_free;
 	uint32_t io_calls, io_bytes, io_us, io_main_us;
+	/* capture version 3: the port's GE time, the GE-diagnosis step, free heap bytes */
+	uint32_t ge_busy_us, ge_replay_us, gediag, heap_free, reserved;
 } Frame;
+#define FR_SPIKE     1u          /* flags: this frame froze the recorder */
+#define FR_PIPELINED 2u          /* GE done came before the list was built: a CPU/GE pipeline */
 
 /* waits of the registered threads other than main (capture version 2): the host uses them to give back to
  * a thread the samples taken in the scheduler's interrupts-off paths around its waits */
@@ -150,6 +154,18 @@ static struct {
 	volatile uint32_t m_allocs, m_frees, m_bytes, m_live, io_calls, io_bytes, io_us, io_main_us;
 	volatile int busy;              /* the profiler itself is doing I/O (capture save): counters ignore it */
 	uint32_t c0_allocs, c0_frees, c0_bytes, c0_io_calls, c0_io_bytes, c0_io_us, c0_io_main_us;
+	/* optional hardware counters (sprof2_hw.c) */
+	const sprof__hw_ops *hw;
+	/* capture version 3 */
+	char scene[48];
+	uint32_t save_reason;           /* 0 manual, 1 scene change, 2 shutdown */
+	char notes[2048];
+	uint32_t notes_len;
+	uint32_t heap_free_min, max_free_min;
+	const char *const *gd_names;
+	uint32_t gd_n, gd_fps, gd_rounds, gd_step, gd_in_step, gd_on;
+	void (*gd_apply)(int, void *);
+	void *gd_user;
 } S;
 
 static NO_INSTR uint32_t now(void) { return sceKernelGetSystemTimeLow(); }
@@ -400,7 +416,11 @@ void sprof_zone_begin(sprof_zone_def *z)
 	if (!S.on) return;
 	if (z->id == 0xFFFF) zone_register(z);
 	uint32_t d = S.zdepth;
-	if (d < ZDEPTH) { S.zid[d] = z->id; S.zt0[d] = now(); }
+	if (d < ZDEPTH) {
+		S.zid[d] = z->id;
+		if (S.hw && S.hw->zone_begin) S.hw->zone_begin(d);
+		S.zt0[d] = now();
+	}
 	S.zdepth = d + 1;
 }
 
@@ -411,13 +431,18 @@ void sprof_zone_end(void)
 	uint32_t d = --S.zdepth;
 	if (d >= ZDEPTH) return;
 	S.cur.zones++;
-	if (S.frozen || S.zid[d] >= MAX_ZONES) return;
-	Ev *e = &S.ev[S.ev_n++ & S.ev_mask];
+	if (S.frozen || S.zid[d] >= MAX_ZONES) {
+		if (S.hw && S.hw->zone_end) S.hw->zone_end(d, 0, 0);
+		return;
+	}
+	uint32_t at = S.ev_n++;
+	Ev *e = &S.ev[at & S.ev_mask];
 	e->t0 = S.zt0[d];
 	e->t1 = t;
 	e->id = S.zid[d];
 	e->depth = (uint8_t)d;
 	e->kind = 0;
+	if (S.hw && S.hw->zone_end) S.hw->zone_end(d, at, 1);
 }
 
 void sprof_count(sprof_counter_def *c, int32_t v)
@@ -485,7 +510,15 @@ void sprof_frame_begin(void)
 	S.c0_io_calls = S.io_calls; S.c0_io_bytes = S.io_bytes; S.c0_io_us = S.io_us; S.c0_io_main_us = S.io_main_us;
 	S.vcount0 = sceDisplayGetVcount();
 	S.zdepth = 0;
+	if (S.gd_on) {
+		uint32_t step = S.gd_step;               /* even: baseline; odd: toggle (step / 2) % n */
+		int flag = (step & 1u) ? (int)((step / 2u) % S.gd_n) : -1;
+		if (S.gd_in_step == 0 && S.gd_apply) S.gd_apply(flag, S.gd_user);
+		S.cur.gediag = (flag < 0 ? 1u : 2u + (uint32_t)flag) | (S.gd_in_step < 255u ? S.gd_in_step : 255u) << 8 |
+		               (step / (2u * S.gd_n)) << 16;
+	}
 	S.frame_open = 1;
+	if (S.hw && S.hw->frame_begin) S.hw->frame_begin();
 	S.cur.t_begin = now();
 	S.cur.prof_us = S.cur.t_begin - h0;
 }
@@ -498,6 +531,12 @@ static NO_INSTR int verdict(const Frame *f, uint32_t frame_us, uint32_t active)
 	uint32_t io = f->wait_us[SPROF_WAIT_IO], ge = f->wait_us[SPROF_WAIT_GE], vb = f->wait_us[SPROF_WAIT_VBLANK];
 	if (io * 5 > frame_us) return SPROF_VERDICT_IO;
 	if (frame_us <= VBLANK_US + VBLANK_US / 20) return vb > 500 ? SPROF_VERDICT_PRESENT : SPROF_VERDICT_BALANCED;
+	if (f->ge_busy_us) {
+		/* the GE time is known: whichever of CPU work and GE busy is longer bounds the frame (with a CPU/GE
+		   pipeline the GE wait alone says little) */
+		int32_t cpu = (int32_t)frame_us - (int32_t)ge - (int32_t)vb;
+		return (int32_t)f->ge_busy_us > cpu ? SPROF_VERDICT_GE : SPROF_VERDICT_CPU;
+	}
 	if (ge * 5 > frame_us) return SPROF_VERDICT_GE;
 	(void)active;
 	return SPROF_VERDICT_CPU;
@@ -524,6 +563,7 @@ void sprof_frame_end(void)
 	f->t_end = t_end;
 	if (!f->t_built) f->t_built = t_end;
 	if (!f->t_ge) f->t_ge = f->t_built;
+	if ((int32_t)(f->t_ge - f->t_built) < 0) f->flags |= FR_PIPELINED;   /* GE done before the list: pipeline */
 	f->vblanks = sceDisplayGetVcount() - S.vcount0;
 	f->ev_count = S.ev_n - f->ev_first;
 	f->smp_count = S.smp_n - f->smp_first;
@@ -539,7 +579,10 @@ void sprof_frame_end(void)
 	if (S.cfg.heap_stats) {
 		struct mallinfo mi = mallinfo();
 		f->heap_used = (uint32_t)mi.uordblks;
+		f->heap_free = (uint32_t)mi.fordblks;
 		f->max_free = (uint32_t)sceKernelMaxFreeMemSize();
+		if (f->heap_free < S.heap_free_min) S.heap_free_min = f->heap_free;
+		if (f->max_free < S.max_free_min) S.max_free_min = f->max_free;
 	}
 	if (S.cfg.run_clocks) run_clocks_read(f);
 	uint32_t frame_us = t_end - f->t_begin, waits = 0;
@@ -551,7 +594,7 @@ void sprof_frame_end(void)
 	L->index = f->index;
 	L->frame_us = frame_us;
 	L->build_us = f->t_built - f->t_begin;
-	L->ge_tail_us = f->t_ge - f->t_built;
+	L->ge_tail_us = (f->flags & FR_PIPELINED) ? 0 : f->t_ge - f->t_built;   /* never an unsigned underflow */
 	L->present_us = t_end - f->t_ge;
 	memcpy(L->wait_us, f->wait_us, sizeof L->wait_us);
 	L->cpu_active_us = active;
@@ -575,15 +618,16 @@ void sprof_frame_end(void)
 	L->samples_on_cpu = on_cpu;
 	L->allocs = f->allocs; L->frees = f->frees; L->alloc_bytes = f->alloc_bytes;
 	L->io_calls = f->io_calls; L->io_bytes = f->io_bytes; L->io_us = f->io_us;
-	f->prof_us += est / 1000u;
 	L->samples = f->smp_count;
 
 	uint32_t med = median_hist(frame_us);
+	if (S.hw && S.hw->frame_end) est += S.hw->frame_end(S.fr_n, f->zones, !S.frozen);
+	f->prof_us += est / 1000u;
 	if (!S.frozen) {
 		S.fr[S.fr_n++ & S.fr_mask] = *f;
 		if (S.cfg.spike_x10 && S.nhist >= 32 && (uint64_t)frame_us * 10u > (uint64_t)med * S.cfg.spike_x10) {
 			S.frozen = 1;
-			S.fr[(S.fr_n - 1) & S.fr_mask].flags |= 1;   /* the spike that froze the recorder */
+			S.fr[(S.fr_n - 1) & S.fr_mask].flags |= FR_SPIKE;   /* the spike that froze the recorder */
 		}
 	}
 	S.frame_open = 0;
@@ -592,6 +636,13 @@ void sprof_frame_end(void)
 	L->prof_us = f->prof_us + house;
 	L->prof_hi_us = L->prof_us + extra / 1000u;
 	if (!S.frozen) S.fr[(S.fr_n - 1) & S.fr_mask].prof_us += house;
+	if (S.gd_on && ++S.gd_in_step >= S.gd_fps) {
+		S.gd_in_step = 0;
+		if (++S.gd_step >= S.gd_rounds * 2u * S.gd_n) {
+			S.gd_on = 0;
+			if (S.gd_apply) S.gd_apply(-1, S.gd_user);   /* normal rendering again */
+		}
+	}
 }
 
 const sprof_frame_info *sprof_last_frame(void) { return &S.last; }
@@ -729,6 +780,9 @@ void sprof_default_config(sprof_config *c)
 	c->run_clocks = 1;
 	c->spike_x10 = 0;
 	c->heap_stats = 1;
+	c->scene_min_frames = 30;
+	c->save_on_shutdown = 1;
+	c->run_header_battery = 0;
 }
 
 static NO_INSTR uint32_t pow2_floor(uint32_t v)
@@ -756,6 +810,8 @@ int sprof_init(const sprof_config *c)
 	S.mem_bytes = evn * sizeof(Ev) + frn * sizeof(Frame) + (S.smp ? S.smp_cap * sizeof(Smp) : 0);
 	S.vt = -1;
 	S.cur_slot = TRK_NONE;
+	S.heap_free_min = S.max_free_min = 0xFFFFFFFFu;
+	if (!S.cfg.scene_min_frames) S.cfg.scene_min_frames = 30;
 	S.on = 1;
 	sprof_thread_register("main");
 
@@ -780,6 +836,14 @@ int sprof_init(const sprof_config *c)
 void sprof_shutdown(void)
 {
 	if (!S.on) return;
+	if (S.cfg.save_on_shutdown && !S.frame_open && S.fr_n >= S.cfg.scene_min_frames && S.dir[0]) {
+		S.save_reason = 2;
+		sprof_capture_save();
+	}
+	if (S.gd_on && S.gd_apply) S.gd_apply(-1, S.gd_user);
+	S.gd_on = 0;
+	if (S.hw && S.hw->shutdown) S.hw->shutdown();
+	S.hw = 0;
 	sampler_stop();
 	S.on = 0;
 	free(S.ev);
@@ -862,11 +926,25 @@ int sprof_capture_save(void)
 	}
 	if (fd < 0) { S.frozen = was_frozen; S.busy = 0; return fd < 0 ? fd : -1; }
 
-	uint32_t hdr[4] = { 0x32525053u /* "SPR2" */, 2, S.cfg.build, 0 };
+	uint32_t hdr[4] = { 0x32525053u /* "SPR2" */, 3, S.cfg.build, 0 };
 	int ok = put(fd, hdr, sizeof hdr);
 	uint32_t env[12] = { S.mhz_x100, S.getter_cpu, S.getter_bus, S.fw, S.total_free, S.max_free, S.mem_bytes,
 	                     S.cfg.sampler_hz, S.init_addr, S.nslots, nf, S.cfg.run_clocks };
 	ok = ok && chunk(fd, "ENVI", env, sizeof env);
+	{
+		/* run header (version 3; the clocks are in ENVI): the lowest free heap and largest free block so far, the battery only if
+		   asked (personal data) */
+		uint32_t rh[8] = { 0 /* reserved */, S.heap_free_min, S.max_free_min,
+		                   0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, S.save_reason, 0 };
+		if (S.cfg.run_header_battery) {
+			rh[3] = (uint32_t)scePowerGetBatteryLifePercent();
+			rh[4] = (uint32_t)scePowerGetBatteryVolt();
+			rh[5] = (uint32_t)scePowerIsPowerOnline();
+		}
+		ok = ok && chunk(fd, "RUNH", rh, sizeof rh);
+		ok = ok && chunk(fd, "SCEN", S.scene, (uint32_t)strlen(S.scene));
+		if (S.notes_len) ok = ok && chunk(fd, "NOTE", S.notes, S.notes_len);
+	}
 	uint32_t cal[10] = { S.c_timer, S.c_zone, S.c_inner, S.c_hook, S.c_sample, S.c_wait, S.c_runclk, S.c_zone_best,
 	                     S.c_sample_mem, 1 /* estimator: 1 = prof_us counts on-CPU samples only */ };
 	ok = ok && chunk(fd, "CALB", cal, sizeof cal);
@@ -896,6 +974,13 @@ int sprof_capture_save(void)
 		ok = put_str(names, &o, sizeof names, S.slot[i].name);
 	}
 	ok = ok && chunk(fd, "THRD", names, o);
+	if (S.gd_names && S.gd_n) {
+		o = 0;
+		uint32_t gh[3] = { S.gd_n, S.gd_fps, S.gd_rounds };
+		memcpy(names + o, gh, sizeof gh); o += sizeof gh;
+		for (uint32_t i = 0; i < S.gd_n && ok; i++) ok = put_str(names, &o, sizeof names, S.gd_names[i]);
+		ok = ok && chunk(fd, "GDIA", names, o);
+	}
 
 	/* frames, rebased so that ev_first / smp_first index the chunks below */
 	uint32_t fbytes = nf * sizeof(Frame);
@@ -929,6 +1014,7 @@ int sprof_capture_save(void)
 			if ((int32_t)(w->t1 - t_first) >= 0) ok = put(fd, w, sizeof *w);
 		}
 	}
+	if (ok && S.hw && S.hw->save) ok = S.hw->save((int)fd, f_first, f_last, ev0, ev1);
 	ok = ok && chunk(fd, "END ", 0, 0);
 	ok = (sceIoClose(fd) >= 0) && ok;
 	if (!ok) { sceIoRemove(path); S.frozen = was_frozen; S.busy = 0; return -1; }
@@ -939,5 +1025,100 @@ int sprof_capture_save(void)
 	S.ev_n = 0;
 	S.smp_n = 0;
 	S.frozen = 0;
+	if (S.hw && S.hw->saved) S.hw->saved();
+	S.save_reason = 0;
 	return num;
+}
+
+/* ------------------------------------------------------------------ the interface to sprof2_hw.c */
+void sprof__hw_set(const sprof__hw_ops *ops) { S.hw = ops; }
+uint32_t sprof__frame_cap(void) { return S.on ? S.fr_mask + 1 : 0; }
+uint32_t sprof__ev_mark(void) { return S.ev_n; }
+void sprof__ev_rewind(uint32_t mark) { S.ev_n = mark; }
+
+uint32_t sprof__burst(uint32_t hz, uint32_t reps)
+{
+	if (!S.on) return 0;
+	int running = S.vt >= 0;         /* the normal sampler: stopped for the burst, started again after */
+	if (running) sampler_stop();
+	uint32_t s0 = S.smp_n, f0 = S.frozen;
+	S.frozen = 0;
+	if (hz && S.smp) sampler_start(hz);
+	for (uint32_t k = 0; k < reps; k++) work_unit(0);
+	if (hz && S.smp) sampler_stop();
+	uint32_t n = S.smp_n - s0;
+	S.smp_n = s0;                    /* calibration samples belong to no frame */
+	S.frozen = f0;
+	if (running) sampler_start(S.cfg.sampler_hz);
+	return n;
+}
+
+/* ------------------------------------------------------------------ capture version 3: GE time, scenes, notes, GEDIAG */
+void sprof_ge_time(uint32_t busy_us, uint32_t replay_us)
+{
+	if (!S.on) return;
+	if (S.frame_open) { S.cur.ge_busy_us = busy_us; S.cur.ge_replay_us = replay_us; return; }
+	if (S.fr_n && !S.frozen) {
+		Frame *f = &S.fr[(S.fr_n - 1) & S.fr_mask];
+		f->ge_busy_us = busy_us;
+		f->ge_replay_us = replay_us;
+	}
+}
+
+int sprof_scene(const char *name)
+{
+	if (!S.on || S.frame_open) return -1;
+	int num = -1;
+	if (S.fr_n >= S.cfg.scene_min_frames && S.dir[0]) {
+		S.save_reason = 1;
+		num = sprof_capture_save();
+	} else {
+		/* too short to keep: drop it, so that the next scene's capture holds only the next scene */
+		S.fr_n = 0;
+		S.ev_n = 0;
+		S.smp_n = 0;
+		S.frozen = 0;
+		if (S.hw && S.hw->saved) S.hw->saved();
+	}
+	snprintf(S.scene, sizeof S.scene, "%s", name ? name : "");
+	return num;
+}
+
+void sprof_note(const char *key, const char *value)
+{
+	if (!S.on) return;
+	int n = snprintf(S.notes + S.notes_len, sizeof S.notes - S.notes_len, "%s=%s\n", key ? key : "", value ? value : "");
+	if (n > 0 && S.notes_len + (uint32_t)n < sizeof S.notes) S.notes_len += (uint32_t)n;
+}
+
+int sprof_gediag_start(const char *const *names, uint32_t n, uint32_t frames_per_step, uint32_t rounds,
+                       void (*apply)(int flag, void *user), void *user)
+{
+	if (!S.on || S.gd_on || !names || !n || n > 32 || !apply) return -1;
+	S.gd_names = names;
+	S.gd_n = n;
+	S.gd_fps = frames_per_step ? frames_per_step : 30;
+	S.gd_rounds = rounds ? rounds : 2;
+	S.gd_apply = apply;
+	S.gd_user = user;
+	S.gd_step = 0;
+	S.gd_in_step = 0;
+	S.gd_on = 1;
+	return 0;
+}
+
+int sprof_gediag_running(void) { return S.on && S.gd_on; }
+
+/* the profiler's own Memory Stick writes (sprof2_log.c, captures): not counted as the game's I/O */
+int sprof__io_begin_own(void)
+{
+	if (!S.on) return 0;
+	int was = S.busy;
+	S.busy = 1;
+	return 2 | (was ? 1 : 0);
+}
+
+void sprof__io_end_own(int marked)
+{
+	if (marked & 2) S.busy = marked & 1;
 }

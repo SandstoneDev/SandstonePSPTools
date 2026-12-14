@@ -63,6 +63,12 @@ typedef struct sprof_config {
 	uint32_t run_clocks;            /* 1 = read registered threads' run clocks each frame (~2.5 us per thread) */
 	uint32_t spike_x10;             /* freeze the recorder when a frame exceeds this x 0.1 x the median; 0 = off */
 	uint32_t heap_stats;            /* 1 = mallinfo + sceKernelMaxFreeMemSize each frame (~5 us); default 1 */
+	/* capture version 3 */
+	uint32_t scene_min_frames;      /* sprof_scene / shutdown save a capture only with at least this many frames
+	                                   (default 30) */
+	uint32_t save_on_shutdown;      /* 1 = sprof_shutdown saves the frames not saved yet (default 1) */
+	uint32_t run_header_battery;    /* 1 = battery % and voltage in every capture's run header (default 0: they
+	                                   are personal data; never publish a capture that has them) */
 } sprof_config;
 
 typedef struct sprof_frame_info {
@@ -100,6 +106,41 @@ void sprof_wait_begin(int kind);              /* before a blocking call of a reg
 void sprof_wait_end(void);                    /* after it */
 
 void sprof_freeze(void);                      /* stop recording until the next save (keeps what led up to now) */
+
+/* capture version 3 */
+/* This frame's GE time, from the port's GE measurement (e.g. gesamp): busy_us = the GE's busy share x the frame,
+ * replay_us = an exact replay of the frame's list (0 = none). Called while the frame is open it goes to that frame,
+ * between frames to the last recorded one. With it the report splits CPU and GE time even when they overlap (a
+ * CPU/GE pipeline): CPU work = frame - GE wait - vblank wait; overlap = CPU work + GE busy - frame. */
+void sprof_ge_time(uint32_t busy_us, uint32_t replay_us);
+/* A scene change, between frames: saves the previous scene's capture if it has at least scene_min_frames frames
+ * (a short scene, a death, a menu still gets its profile), then names the next one. Returns the file number or
+ * -1 if nothing was saved. */
+int  sprof_scene(const char *name);
+/* A line of the run header, in every capture: ARK settings, build flags, anything the port knows (max 2 KB). */
+void sprof_note(const char *key, const char *value);
+/* GE cause breakdown ("GEDIAG"): the port names its render toggles (no shadows, no translucency, no textures,
+ * tiny textures, no fog, a 1-pixel scissor, ...) and gives a function that applies one: flag = -1 restores the
+ * normal rendering, 0..n-1 turns that one toggle on (the others off). sprof2 runs baseline, toggle 0, baseline,
+ * toggle 1, ... (frames_per_step frames each) `rounds` times, calling apply between frames, and tags every frame
+ * with its step; feed the GE time with sprof_ge_time. `summary` gives each toggle's GE delta against the
+ * neighbouring baselines; a 1-pixel scissor's delta estimates the fill (pixel) share of the GE time. */
+int  sprof_gediag_start(const char *const *names, uint32_t n, uint32_t frames_per_step, uint32_t rounds,
+                        void (*apply)(int flag, void *user), void *user);
+int  sprof_gediag_running(void);
+
+/* crash-safe session log and watchdog file (optional: sprof2_log.c, user mode). Lines go to RAM; sprof_log_tick,
+ * called BETWEEN frames, appends them with one open / write / close every reopen_ms (so the file's size in the
+ * FAT is right if the program hangs) and rewrites the watchdog file every watch_ms (time, frame, phase, last line).
+ * busy() = 1 (e.g. USB mode) postpones every write. */
+int  sprof_log_open(const char *path, const char *watch_path, uint32_t reopen_ms, uint32_t watch_ms);
+void sprof_log_set_busy(int (*busy)(void));
+void sprof_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void sprof_log_tick(uint32_t frame, const char *phase);
+int  sprof_log_flush(void);
+void sprof_log_close(void);
+int  sprof__io_begin_own(void);
+void sprof__io_end_own(int marked);
 /* used by sprof2_wrap.c (memory and I/O counters through linker wraps, see sprof2_wrap.mk) */
 void sprof__note_alloc(uint32_t bytes);
 void sprof__note_free(void);
@@ -110,6 +151,57 @@ int  sprof_is_frozen(void);                   /* 1 after sprof_freeze or a spike
 int  sprof_capture_save(void);                /* between frames: one open, one write, one close; >= 0 = file number */
 const sprof_frame_info *sprof_last_frame(void);
 const char *sprof_verdict_name(int v);
+
+/* ------------------------------------------------------------------ hardware counters (optional: sprof2_hw.c)
+ * The ALLEGREX counter block read from user mode through the window of write-table item K3 (SandstonePSPTools
+ * docs/PROFILER_V2_KERNEL_WRITE_TABLE.md). Link sprof2_hw.c and -lpspkubridge (ARK) to use it; without them
+ * nothing here is called and sprof2 has no kernel dependency. Counter words (pspsdk order, checked on a PSP-1000
+ * and a PSP-3008): 1 systemck, 2 cpuck, 3 internal, 4 memory stall, 8 bus, 9 uncached load, 10 uncached store,
+ * 11 cached load, 12 cached store, 13 I-miss, 14 D-miss, 15 D-writeback, 17 FPU, 18 VFPU. */
+#define SPROF_HW_WORD(n)      (1u << (n))
+#define SPROF_HW_FRAME_DEFAULT (SPROF_HW_WORD(2) | SPROF_HW_WORD(4) | SPROF_HW_WORD(8) | SPROF_HW_WORD(9) | \
+                               SPROF_HW_WORD(11) | SPROF_HW_WORD(13) | SPROF_HW_WORD(14) | SPROF_HW_WORD(15))
+#define SPROF_HW_ZONE_DEFAULT  (SPROF_HW_WORD(2) | SPROF_HW_WORD(4) | SPROF_HW_WORD(14) | SPROF_HW_WORD(13))
+enum { SPROF_HW_OFF = 0, SPROF_HW_WINDOW, SPROF_HW_KERNEL /* the kernel-snapshot fallback: removed, old captures only */ };
+
+typedef struct sprof_hw_config {
+	uint32_t frame_words;           /* words per frame, at most 8 (default SPROF_HW_FRAME_DEFAULT) */
+	uint32_t zone_words;            /* words per zone, at most 4 (default SPROF_HW_ZONE_DEFAULT); 0 = none */
+	uint32_t zone_ring;             /* per-zone records kept, default 8192 (20 bytes each) */
+	uint32_t power_callback;        /* 1 = own power callback: close before suspend, re-open after resume only if
+	                                   the bus register reads 0 (default 1) */
+} sprof_hw_config;
+
+void sprof_hw_default_config(sprof_hw_config *c);
+int  sprof_hw_attach(const sprof_hw_config *c); /* right after sprof_init, before the first frame; returns the state */
+void sprof_hw_close(void);                      /* close the window and stop the counters: call it from your exit
+                                                   callback (HOME) too. Idempotent */
+int  sprof_hw_state(void);
+void sprof_hw_zone_counters(int on);            /* per-zone reads on (default) or off at run time (A/B runs) */
+
+/* internal: what sprof2_hw.c plugs into sprof2.c (all null until sprof_hw_attach) */
+typedef struct sprof__hw_ops {
+	void (*zone_begin)(uint32_t depth);
+	void (*zone_end)(uint32_t depth, uint32_t ev_index, int recorded);
+	void (*frame_begin)(void);
+	uint32_t (*frame_end)(uint32_t fr_pos, uint32_t zones, int recorded);   /* returns its own cost, ns */
+	int (*save)(int fd, uint32_t fr_first, uint32_t fr_last, uint32_t ev0, uint32_t ev1);
+	void (*saved)(void);
+	void (*shutdown)(void);
+} sprof__hw_ops;
+void sprof__hw_set(const sprof__hw_ops *ops);
+uint32_t sprof__frame_cap(void);
+uint32_t sprof__burst(uint32_t hz, uint32_t reps);   /* calibration: reps work units with the sampler at hz (0 = off);
+                                                        returns the samples taken, which are discarded */
+uint32_t sprof__ev_mark(void);
+void sprof__ev_rewind(uint32_t mark);
+/* bench support in sprof2_hw.c (PSPBench PROFV2 H4/H6) */
+int  sprof_hw__clear_enable(void);                        /* K1-W2 while the window is open: the health check's test */
+void sprof_hw__info(uint32_t out[12]);                    /* state, bus reg seen, enable orig, close read-back,
+                                                             re-enables, invalid frames, events, c_snap, c_zone,
+                                                             c_ksnap (ns), calibration samples, kernel errors */
+void sprof_hw__last_frame(uint32_t out[9]);                /* flags, then the frame words */
+void sprof_hw__last_zone(uint32_t out[5]);                 /* event index, then the zone words */
 
 /* ------------------------------------------------------------------ macros */
 #if SPROF_ENABLE
